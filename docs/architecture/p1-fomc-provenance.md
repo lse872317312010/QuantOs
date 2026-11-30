@@ -31,7 +31,28 @@
 
 第 2 段生成的 `Evidence`（`EVENT`，方向分 0）与 `EvidenceLink`（`OBSERVATION` / `CONTEXT`）共用证据 ID `a5464a08efbd328c1577c930bdf146201d4220dc35da083b338e350884a74a9e`。以该段落序号构建 `FomcStatementEvidenceProvider`，可用 `collect_evidence(instrument="FOMC", as_of=version.available_at, context={})` 重读该观察，并用 `evidence_link(version.available_at, version_id=version.version_id)` 重读精确版本链接。
 
-同期 bStocks 行情仍缺失。本次只验证真实声明归档和段落回链，**P1 未验收**。下一验收点为人工复核并在同一 `as_of` 下关联获准且实际可用的同期行情。
+2026-10-28 FOMC 当日的同期行情仍缺失；2026-11-30 已另采集当前 SPYBUSDT 配对样本（见下节），可在同一 `as_of` 下与已归档声明联读，但它不是 FOMC 当日行情。**P1 未验收**，验收范围待所有者确认。
+
+## 2026-11-30 当前配对行情样本
+
+2026-11-30 06:46:08Z，使用仓库现有 bStocks 采集器，经所有者本机 Clash HTTPS 代理（`127.0.0.1:7897`；公开只读、无账户/密钥）采集 SPYBUSDT 的最新 `bookTicker` 与 `referencePrice`，并落盘为 `E:/github_prj/QuantOs/data/p1-fomc/live_snapshot.csv`（576 bytes，SHA-256 `d1544d946fe1c173daa72be4017b6e816cb914c8b24da1d5c22fe31aa142ca58`）。采集前修复了 SDK 14.0.0 模型列表兼容问题（[#54](https://github.com/lse872317312010/QuantOs/issues/54)，修复 [#55](https://github.com/lse872317312010/QuantOs/pull/55)），否则 `book_tickers` 返回模型而非 dict。
+
+| 字段 | 值 |
+| --- | --- |
+| `observed_at_utc` | `2026-11-30T06:46:08.774783Z` |
+| `available_timestamp_ms` | `1796021168774` |
+| `bid` / `ask` / `mid` | `734.89` / `734.92` / `734.905` |
+| `spread_bps` | `0.408216` |
+| `reference_price` / `reference_timestamp_ms` | `735.04` / `1796021167474` |
+| `reference_lag_ms` | `1300` |
+| `book_age_ms` / `reference_receive_age_ms` | `150` / `0` |
+| 注册 catalog | `E:/github_prj/QuantOs/data/p1-fomc/bstocks_live.duckdb` |
+| book Parquet | `book-56289ae235906d821d64d844a026077821260c9d35d307d0d16eb4838a42febe.parquet` |
+| reference Parquet | `reference-5a5e8e8bdafd7bde5efb97152e71921e451c516060bad1b4d65995c334324931.parquet` |
+| `as_of` 快照 | `2026-11-30T06:46:08.775Z`：bid `734.89` / ask `734.92` / reference `735.04` |
+| 质量 | book `HEALTHY`（freshness 0.151 s）、reference `HEALTHY`（1.301 s） |
+
+在同一 `as_of` 下，已归档 FOMC 版本 `c1a58ed9cf669a729807068c3d0eb8c903a6886d25f78aa7c6a00534a2b2552b`（`available_at` 2026-11-30T02:46:00.268472Z）仍可读；第 2 段证据 ID 为 `a5464a08efbd328c1577c930bdf146201d4220dc35da083b338e350884a74a9e`。这证明来源与行情可以在同一截止点联读，但**行情是 2026-11-30 当前样本，不是 2026-10-28 FOMC 当日行情**，不能用于事件时点反应或因果结论。P1 是否以该样本验收，待所有者确认。
 
 ## 本地接口
 
