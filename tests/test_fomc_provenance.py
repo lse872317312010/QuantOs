@@ -46,6 +46,25 @@ def test_original_hash_storage_and_idempotent_retry(archive):
     assert initial.attribution == source.ATTRIBUTION
 
 
+def test_blank_separator_preserves_raw_bytes_and_content_paragraph_numbers(archive):
+    repo, _ = archive
+    body = b"<p>First.</p>\r\n<p>&nbsp;</p>\r\n<p>Second.</p>"
+    version = repo.record(URI, body, published_at=PUBLISHED, first_seen_at=SEEN)
+    assert version.raw_body == body
+    assert version.version_id == sha256(body).hexdigest()
+    assert version.paragraph(1) == "First."
+    assert version.paragraph(2) == "Second."
+    with pytest.raises(SourceAvailabilityError, match="paragraph 3 is missing"):
+        version.paragraph(3)
+
+
+@pytest.mark.parametrize("body", [b"", b"<p></p>", b"<p>&nbsp;</p>"])
+def test_statement_without_content_is_rejected(archive, body):
+    repo, _ = archive
+    with pytest.raises(ValueError, match="complete HTML paragraphs"):
+        repo.record(URI, body, published_at=PUBLISHED, first_seen_at=SEEN)
+
+
 def test_late_revision_visibility_and_exact_paragraph_backlink(archive):
     repo, clock = archive
     initial = repo.record(URI, BODY, published_at=PUBLISHED, first_seen_at=SEEN)

@@ -53,9 +53,8 @@ class _Paragraphs(HTMLParser):
         if tag == "p":
             assert self.parts is not None
             paragraph = " ".join("".join(self.parts).split())
-            if not paragraph:
-                raise ValueError("empty statement paragraph")
-            self.paragraphs.append(paragraph)
+            if paragraph:
+                self.paragraphs.append(paragraph)
             self.parts = None
 
     def handle_data(self, data: str) -> None:
