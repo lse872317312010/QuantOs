@@ -49,6 +49,10 @@ P0–P6 是验收门槛而不是工期承诺。全部未验收。可并行开展
 
 **退出证据：** 目标提交的相关回归测试、全套适用 CI、审查关闭或人工确认的不适用记录；明确历史结果影响。P0 未通过不得将 #16 或受影响旧结果作为正式预测/评分依据。
 
+#### 2026-11-30 Windows 审计修复
+
+- [#47 修复 Windows 审计误判](https://github.com/lse872317312010/QuantOs/pull/47) 修复了 `quote_audit` 在 Windows 上把未变化文件误判为 `changed_during_read`：Windows 版本比较略去 `st_ctime_ns`，保留 `st_dev`、`st_ino`、`st_size`、`st_mtime_ns` 与真实替换/原地修改检测；POSIX 继续比较 `ctime`。新增路径/句柄 ctime 差异、真实替换和原地修改的确定性回归。Windows 专项两轮各 12 passed，全套 235 passed，Ruff 通过；Ubuntu CI [46328960421](https://github.com/lse872317312010/QuantOs/actions/runs/46328960421) 为 235 passed；Codex 审查无发现。合并提交 [`92b6523`](https://github.com/lse872317312010/QuantOs/commit/92b6523cdd0e1e8e17e84f167afd65ba9d4b1f4c)，[Issue #46](https://github.com/lse872317312010/QuantOs/issues/46) 已关闭。
+
 #### 2026-11-27 验证栈收束
 
 - [#31 交易日 UTC 边界复验](https://github.com/lse872317312010/QuantOs/pull/31) 已合入验证分支 `verify/p0-integration`（合并提交 [`6807cc1`](https://github.com/lse872317312010/QuantOs/commit/6807cc1365a18d4b6bb2f3b7610951f715114693)）。精确 head CI [45586980922](https://github.com/lse872317312010/QuantOs/actions/runs/45586980922) 与 [45600197676](https://github.com/lse872317312010/QuantOs/actions/runs/45600197676) 通过，Codex 审查无发现；合并后的推送 CI [45960664541](https://github.com/lse872317312010/QuantOs/actions/runs/45960664541) 通过。该 PR 的目标是验证分支，不是 `main`。
@@ -225,7 +229,7 @@ P0–P6 是验收门槛而不是工期承诺。全部未验收。可并行开展
 | --- | --- | --- | --- |
 | 1 | 所有者审核并采纳宪法 | #17，C15 | 已合入主线并生效 |
 | 2 | 修复预测登记的 UTC/DST 时序并采用交易日收盘期限 | #16、#28 的合并提交和主线 CI | 两项均已合并，见[主线记录](#p0-mainline) |
-| 3 | 审计既有研究、风险与快照 | [行情主线记录](#p0-mainline)、[研究与风险主线记录](#p0-closeout) | 工程修复已全部合入，主线 233 项通过（含 #44 移植的时序回放覆盖）。单独复验时序与故障 14 项通过。历史归档范围待确认。 |
+| 3 | 审计既有研究、风险与快照 | [行情主线记录](#p0-mainline)、[研究与风险主线记录](#p0-closeout) | 工程修复已全部合入，主线 235 项通过（含 #44 移植的时序回放覆盖与 #47 的 Windows 审计修复）。单独复验时序与故障 14 项通过。历史归档范围待确认。 |
 | 4 | 接入首个获准资料并建立来源版本记录 | P0；P1；[Issue #23](https://github.com/lse872317312010/QuantOs/issues/23) | FOMC 候选来源预研，未取得实际配对行情；未验收 |
 | 5 | 知识检索、假设登记及持久化 | P1→P2→P3 | 未验收 |
 | 6 | 可复现实验及真实预测到期复盘 | P4→P5 | 未验收 |
