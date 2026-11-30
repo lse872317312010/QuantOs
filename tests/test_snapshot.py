@@ -1,9 +1,69 @@
 from datetime import datetime
+from types import SimpleNamespace
 
 import pytest
 
-from bstocks_alpha.snapshot import _observation
+from bstocks_alpha.binance_market import _to_builtin, book_tickers
+from bstocks_alpha.snapshot import _observation, collect_basis_snapshot
 from bstocks_alpha.universe import BStockInstrument
+
+
+class BookTickerModel:
+    def to_dict(self):
+        return {"symbol": "SPYBUSDT", "bidPrice": "100", "askPrice": "102"}
+
+
+class ModelDumpTicker:
+    def model_dump(self, *, by_alias, exclude_none):
+        assert by_alias and exclude_none
+        return {"symbol": "QQQBUSDT", "bidPrice": "200", "askPrice": "202"}
+
+
+@pytest.fixture
+def model_ticker_client():
+    return SimpleNamespace(
+        rest_api=SimpleNamespace(
+            ticker_book_ticker=lambda: SimpleNamespace(data=lambda: [BookTickerModel()]),
+            reference_price=lambda *, symbol: SimpleNamespace(
+                data=lambda: {"symbol": symbol, "referencePrice": "100", "timestamp": 123}
+            ),
+        )
+    )
+
+
+def test_to_builtin_converts_sdk_model_list():
+    assert _to_builtin([BookTickerModel(), ModelDumpTicker()]) == [
+        {"symbol": "SPYBUSDT", "bidPrice": "100", "askPrice": "102"},
+        {"symbol": "QQQBUSDT", "bidPrice": "200", "askPrice": "202"},
+    ]
+
+
+def test_to_builtin_converts_nested_sdk_models():
+    payload = {"tickers": ([ModelDumpTicker()], {"active": True, "count": 1, "price": 1.5})}
+    assert _to_builtin(payload) == {
+        "tickers": [
+            [{"symbol": "QQQBUSDT", "bidPrice": "200", "askPrice": "202"}],
+            {"active": True, "count": 1, "price": 1.5},
+        ],
+    }
+
+
+def test_book_tickers_returns_dicts_from_sdk_model_list(model_ticker_client):
+    (ticker,) = book_tickers(client=model_ticker_client)
+    assert isinstance(ticker, dict)
+    assert ticker.get("symbol") == "SPYBUSDT"
+
+
+def test_collect_basis_snapshot_accepts_sdk_model_list(model_ticker_client):
+    instrument = BStockInstrument("SPYBUSDT", "SPYB", "USDT", "TRADING", 2)
+    batch = collect_basis_snapshot([instrument], client=model_ticker_client)
+
+    assert batch.failures == ()
+    (observation,) = batch.observations
+    assert observation.symbol == "SPYBUSDT"
+    assert (observation.bid, observation.ask, observation.mid) == (100, 102, 101)
+    assert observation.reference_price == 100
+    assert observation.reference_timestamp_ms == 123
 
 
 def test_rest_snapshot_records_each_pair_only_after_reference_returns(monkeypatch):
