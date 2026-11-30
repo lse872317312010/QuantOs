@@ -18,12 +18,16 @@ def public_spot_client() -> Spot:
 
 def _to_builtin(payload: Any) -> Any:
     """Convert Binance SDK response models to plain Python containers."""
-    if payload is None or isinstance(payload, (str, int, float, bool, dict, list)):
+    if payload is None or isinstance(payload, (str, int, float, bool)):
         return payload
+    if isinstance(payload, dict):
+        return {key: _to_builtin(value) for key, value in payload.items()}
+    if isinstance(payload, (list, tuple)):
+        return [_to_builtin(item) for item in payload]
     if hasattr(payload, "to_dict"):
-        return payload.to_dict()
+        return _to_builtin(payload.to_dict())
     if hasattr(payload, "model_dump"):
-        return payload.model_dump(by_alias=True, exclude_none=True)
+        return _to_builtin(payload.model_dump(by_alias=True, exclude_none=True))
     raise TypeError(f"Unsupported Binance SDK payload type: {type(payload)!r}")
 
 
