@@ -1,0 +1,158 @@
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from quantos.data import AnalyticalCatalog
+from quantos.data import fomc as source
+from quantos.data.catalog import SourceAvailabilityError
+from quantos.evidence import EvidenceEngine
+from quantos.evidence.fomc import FomcStatementEvidenceProvider
+from quantos.learning import EvidenceRole, HypothesisSpec, KnowledgeKind
+
+URI = "https://www.federalreserve.gov/newsevents/pressreleases/monetary20261028a.htm"
+BODY = b"<p>Synthetic statement.</p>\r\n<p>Fixture range: <strong>A &amp; B</strong>.</p>"
+REVISION = b"<p>Synthetic correction.</p>\n<p>Fixture range: C.</p>"
+PUBLISHED = datetime(2026, 10, 28, 18, tzinfo=UTC)
+SEEN = datetime(2026, 11, 2, 0, tzinfo=UTC)
+
+
+@pytest.fixture
+def archive(tmp_path, monkeypatch):
+    class Clock(datetime):
+        current = SEEN + timedelta(minutes=1)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.astimezone(tz)
+
+    monkeypatch.setattr(source, "datetime", Clock)
+    return source.FomcArchive(AnalyticalCatalog(tmp_path / "sample.duckdb")), Clock
+
+
+def test_original_hash_storage_and_idempotent_retry(archive):
+    repo, clock = archive
+    initial = repo.record(URI, BODY, published_at=PUBLISHED, first_seen_at=SEEN)
+    assert initial.version_id == sha256(BODY).hexdigest()
+    assert initial.revision == 1 and initial.supersedes_version_id is None
+    assert initial.recorded_at == clock.current
+    reopened = source.FomcArchive(AnalyticalCatalog(repo.raw_storage_path))
+    clock.current += timedelta(days=1)
+    assert reopened.record(URI, BODY, published_at=PUBLISHED, first_seen_at=clock.current) == initial
+    assert reopened.as_of(URI, clock.current).raw_body == BODY
+    assert initial.license_uri == source.LICENSE_URI
+    assert initial.attribution == source.ATTRIBUTION
+
+
+def test_late_revision_visibility_and_exact_paragraph_backlink(archive):
+    repo, clock = archive
+    initial = repo.record(URI, BODY, published_at=PUBLISHED, first_seen_at=SEEN)
+    with pytest.raises(SourceAvailabilityError, match="no matching"):
+        repo.as_of(URI, SEEN)
+    provider = FomcStatementEvidenceProvider(repo, URI, 2)
+    original = provider.collect_evidence(instrument="TEST", as_of=clock.current, context={})[0]
+    clock.current += timedelta(days=2)
+    with pytest.raises(ValueError, match="current statement version"):
+        repo.record(URI, REVISION, published_at=PUBLISHED, first_seen_at=clock.current)
+    correction = repo.record(
+        URI, REVISION, published_at=PUBLISHED, first_seen_at=clock.current,
+        supersedes_version_id=initial.version_id,
+    )
+    assert correction.supersedes_version_id == initial.version_id
+    assert repo.as_of(URI, correction.available_at - timedelta(microseconds=1)) == initial
+    assert repo.as_of(URI, correction.available_at) == correction
+    assert repo.record(URI, BODY, published_at=PUBLISHED, first_seen_at=clock.current) == initial
+    assert repo.as_of(URI, correction.available_at) == correction
+    with pytest.raises(SourceAvailabilityError, match="no matching"):
+        repo.as_of(URI, initial.available_at, version_id=correction.version_id)
+    meta = original.metadata
+    reopened = source.FomcArchive(AnalyticalCatalog(meta["raw_storage_path"]))
+    cited = reopened.as_of(meta["canonical_uri"], clock.current, version_id=meta["version_id"])
+    assert cited.paragraph(meta["paragraph_number"]) == original.summary == "Fixture range: A & B."
+    assert original.available_at == initial.available_at
+    assert original.directional_score == 0
+    link = provider.evidence_link(clock.current, version_id=initial.version_id)
+    assert link.evidence_id == meta["evidence_id"]
+    assert link.kind is KnowledgeKind.OBSERVATION
+    assert link.role is EvidenceRole.CONTEXT
+    assert provider.evidence_link(clock.current).evidence_id != link.evidence_id
+
+
+@pytest.mark.parametrize(("wall_time", "expected_hours"), [
+    (datetime(2026, 11, 1, 1, 15), 1),
+    (datetime(2026, 3, 8, 1, 59), 0),
+])
+def test_dst_fold_and_spring_gap_use_utc(archive, wall_time, expected_hours):
+    repo, clock = archive
+    eastern = ZoneInfo("America/New_York")
+    published = wall_time.replace(tzinfo=eastern)
+    seen = (
+        published.replace(fold=1)
+        if expected_hours
+        else (wall_time + timedelta(minutes=61)).replace(tzinfo=eastern)
+    )
+    clock.current = seen.astimezone(UTC) + timedelta(microseconds=1)
+    record = repo.record(URI, BODY, published_at=published, first_seen_at=seen)
+    elapsed = timedelta(hours=1) if expected_hours else timedelta(minutes=1)
+    assert record.first_seen_at - record.published_at == elapsed
+    assert record.available_at == clock.current
+    with pytest.raises(SourceAvailabilityError):
+        repo.as_of(URI, seen)
+    assert repo.as_of(URI, clock.current.astimezone(eastern)) == record
+
+
+def test_future_publication_and_naive_timestamps(archive):
+    repo, clock = archive
+    future = clock.current + timedelta(days=1)
+    with pytest.raises(ValueError, match="timezone-aware"):
+        repo.record(URI, BODY, published_at=future.replace(tzinfo=None), first_seen_at=SEEN)
+    with pytest.raises(ValueError, match="cannot precede"):
+        repo.record(URI, BODY, published_at=future, first_seen_at=future)
+    version = repo.record(URI, BODY, published_at=future, first_seen_at=SEEN)
+    assert version.available_at == future
+    with pytest.raises(SourceAvailabilityError):
+        repo.as_of(URI, clock.current)
+    with pytest.raises(ValueError, match="timezone-aware"):
+        repo.as_of(URI, future.replace(tzinfo=None))
+    assert repo.as_of(URI, future) == version
+
+
+def test_reprint_preserves_source_family_for_evidence_count(archive):
+    repo, clock = archive
+    repo.record(URI, BODY, published_at=PUBLISHED, first_seen_at=SEEN)
+    original = FomcStatementEvidenceProvider(repo, URI, 1).evidence_link(clock.current)
+    reprint = replace(original, source_uri="https://example.org/reprint", evidence_id="reprint")
+    hypothesis = HypothesisSpec(
+        hypothesis_id="fixture", version=1, registered_at=clock.current,
+        claim="Fixture claim", mechanism="Fixture mechanism", instruments=("TEST",),
+        horizon_seconds=3600, signal_definition="Fixture signal", benchmark="Fixture baseline",
+        falsification_rule="Fixture failure", counterarguments=("Fixture alternative",),
+        evidence=(original, reprint),
+    )
+    assert hypothesis.source_family_count == 1
+    with pytest.raises(ValueError, match="canonical Federal Reserve"):
+        repo.record(reprint.source_uri, BODY, published_at=PUBLISHED, first_seen_at=SEEN)
+
+
+def test_missing_invalid_and_corrupt_inputs_degrade_through_evidence_engine(archive):
+    repo, clock = archive
+    provider = FomcStatementEvidenceProvider(repo, URI, 2)
+    engine = EvidenceEngine((provider,), required_providers=(provider.name,))
+
+    def failure():
+        batch = engine.collect(instrument="TEST", as_of=clock.current, context={})
+        assert batch.evidence == ()
+        assert len(batch.failures) == 1 and batch.failures[0].required
+        return batch.failures[0].error
+
+    assert "no matching" in failure()
+    with pytest.raises(ValueError, match="unexpected tag"):
+        repo.record(URI, b"<p><img src='logo'></p>", published_at=PUBLISHED, first_seen_at=SEEN)
+    assert "no matching" in failure()
+    repo.record(URI, b"<p>Only one.</p>", published_at=PUBLISHED, first_seen_at=SEEN)
+    assert "paragraph 2 is missing" in failure()
+    with repo.catalog.connection() as con:
+        con.execute("UPDATE quantos_fomc_statements SET raw_body = ?", [BODY])
+    assert "SHA-256 mismatch" in failure()

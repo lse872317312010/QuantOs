@@ -1,0 +1,214 @@
+"""Local archive for the approved Federal Reserve FOMC statement body."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from hashlib import sha256
+from html.parser import HTMLParser
+from pathlib import Path
+
+from quantos.time import as_utc
+
+from .catalog import AnalyticalCatalog, SourceAvailabilityError
+
+SOURCE_FAMILY = "federal-reserve.fomc"
+ATTRIBUTION = "Board of Governors of the Federal Reserve System"
+LICENSE_URI = "https://www.federalreserve.gov/disclaimer.htm"
+EXTRACTION_VERSION = "fomc-html-paragraph-v1"
+_URI = re.compile(
+    r"https://www\.federalreserve\.gov/newsevents/pressreleases/monetary[0-9]{8}a\.htm"
+)
+_INLINE = {"a", "b", "em", "i", "span", "strong", "sub", "sup"}
+
+
+class _Paragraphs(HTMLParser):
+    """Extract paragraphs from a curated body fragment without following links."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.paragraphs: list[str] = []
+        self.parts: list[str] | None = None
+        self.open_tags: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "p" and self.parts is None:
+            self.parts = []
+        elif tag == "br" and self.parts is not None:
+            self.parts.append(" ")
+            return
+        elif self.parts is None or tag not in _INLINE:
+            raise ValueError(f"unexpected tag in approved statement body: {tag}")
+        self.open_tags.append(tag)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag != "br":
+            raise ValueError(f"unexpected self-closing tag in statement body: {tag}")
+        self.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag: str) -> None:
+        if not self.open_tags or self.open_tags.pop() != tag:
+            raise ValueError(f"unbalanced tag in statement body: {tag}")
+        if tag == "p":
+            assert self.parts is not None
+            paragraph = " ".join("".join(self.parts).split())
+            if not paragraph:
+                raise ValueError("empty statement paragraph")
+            self.paragraphs.append(paragraph)
+            self.parts = None
+
+    def handle_data(self, data: str) -> None:
+        if self.parts is not None:
+            self.parts.append(data)
+        elif data.strip():
+            raise ValueError("statement text must be inside a paragraph")
+
+
+def _paragraphs(body: bytes) -> list[str]:
+    parser = _Paragraphs()
+    parser.feed(body.decode("utf-8"))
+    parser.close()
+    if parser.open_tags or not parser.paragraphs:
+        raise ValueError("statement body must contain complete HTML paragraphs")
+    return parser.paragraphs
+
+
+def _require_uri(uri: str) -> None:
+    if not _URI.fullmatch(uri):
+        raise ValueError("expected a canonical Federal Reserve FOMC statement URI")
+
+
+@dataclass(frozen=True, slots=True)
+class StatementVersion:
+    canonical_uri: str
+    version_id: str
+    supersedes_version_id: str | None
+    revision: int
+    published_at: datetime
+    first_seen_at: datetime
+    recorded_at: datetime
+    available_at: datetime
+    extraction_version: str
+    raw_body: bytes
+    source_family: str
+    license_uri: str
+    attribution: str
+
+    def __post_init__(self) -> None:
+        if sha256(self.raw_body).hexdigest() != self.version_id:
+            raise SourceAvailabilityError("statement body SHA-256 mismatch")
+
+    def paragraph(self, number: int) -> str:
+        if self.extraction_version != EXTRACTION_VERSION:
+            raise SourceAvailabilityError("unsupported statement extraction version")
+        paragraphs = _paragraphs(self.raw_body)
+        if type(number) is not int or not 1 <= number <= len(paragraphs):
+            raise SourceAvailabilityError(f"statement paragraph {number} is missing")
+        return paragraphs[number - 1]
+
+
+class FomcArchive:
+    """Append-only statement versions in the existing local DuckDB catalog."""
+
+    def __init__(self, catalog: AnalyticalCatalog) -> None:
+        self.catalog = catalog
+        self.raw_storage_path = str(Path(catalog.path).resolve())
+        with catalog.connection() as con:
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS quantos_fomc_statements (
+                    canonical_uri VARCHAR NOT NULL,
+                    version_id VARCHAR NOT NULL,
+                    supersedes_version_id VARCHAR,
+                    revision INTEGER NOT NULL,
+                    published_at TIMESTAMPTZ NOT NULL,
+                    first_seen_at TIMESTAMPTZ NOT NULL,
+                    recorded_at TIMESTAMPTZ NOT NULL,
+                    available_at TIMESTAMPTZ NOT NULL,
+                    extraction_version VARCHAR NOT NULL,
+                    raw_body BLOB NOT NULL,
+                    source_family VARCHAR NOT NULL,
+                    license_uri VARCHAR NOT NULL,
+                    attribution VARCHAR NOT NULL,
+                    PRIMARY KEY (canonical_uri, version_id),
+                    UNIQUE (canonical_uri, revision)
+                )
+                """
+            )
+
+    def record(
+        self,
+        canonical_uri: str,
+        body: bytes,
+        *,
+        published_at: datetime,
+        first_seen_at: datetime,
+        supersedes_version_id: str | None = None,
+    ) -> StatementVersion:
+        """Store exact, operator-verified body bytes and timestamp this local write."""
+        _require_uri(canonical_uri)
+        published_at, first_seen_at = as_utc(published_at), as_utc(first_seen_at)
+        if not isinstance(body, bytes):
+            raise TypeError("statement body must be bytes")
+        digest = sha256(body).hexdigest()
+        with self.catalog.transaction() as con:
+            previous = con.execute(
+                """
+                SELECT * FROM quantos_fomc_statements
+                WHERE canonical_uri = ? AND version_id = ?
+                """,
+                [canonical_uri, digest],
+            ).fetchone()
+            if previous is not None:
+                return StatementVersion(*previous)
+
+            head = con.execute(
+                """
+                SELECT version_id, revision, first_seen_at, available_at
+                FROM quantos_fomc_statements WHERE canonical_uri = ?
+                ORDER BY revision DESC LIMIT 1
+                """,
+                [canonical_uri],
+            ).fetchone()
+            if supersedes_version_id != (head[0] if head else None):
+                raise ValueError("revision must reference the current statement version")
+
+            _paragraphs(body)
+            recorded_at = datetime.now(UTC)
+            if first_seen_at > recorded_at:
+                raise ValueError("recorded_at cannot precede first_seen_at")
+            available_at = max(published_at, first_seen_at, recorded_at)
+            if head and (first_seen_at < head[2] or available_at < head[3]):
+                raise ValueError("revision clocks cannot move backwards")
+            values = (
+                canonical_uri, digest, supersedes_version_id, head[1] + 1 if head else 1,
+                published_at, first_seen_at, recorded_at, available_at, EXTRACTION_VERSION,
+                body, SOURCE_FAMILY, LICENSE_URI, ATTRIBUTION,
+            )
+            con.execute(
+                """
+                INSERT INTO quantos_fomc_statements VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                values,
+            )
+            return StatementVersion(*values)
+
+    def as_of(
+        self, canonical_uri: str, cutoff: datetime, *, version_id: str | None = None,
+    ) -> StatementVersion:
+        """Resolve the latest known version or the exact version cited by evidence."""
+        _require_uri(canonical_uri)
+        with self.catalog.connection() as con:
+            row = con.execute(
+                """
+                SELECT * FROM quantos_fomc_statements
+                WHERE canonical_uri = ? AND available_at <= ?
+                  AND (? IS NULL OR version_id = ?)
+                ORDER BY revision DESC LIMIT 1
+                """,
+                [canonical_uri, as_utc(cutoff), version_id, version_id],
+            ).fetchone()
+        if row is None:
+            raise SourceAvailabilityError("no matching FOMC statement version available at cutoff")
+        return StatementVersion(*row)
