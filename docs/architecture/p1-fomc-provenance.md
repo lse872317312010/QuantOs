@@ -4,13 +4,38 @@
 
 ## 实际获取记录
 
-2026-11-30T02:16:48.149809Z 从该 Windows 工作树向批准的规范 URL 发出一次公开 HTTPS GET，禁止重定向，无账户、密钥或重试。Python `urllib.request` 在打开响应时抛出完整异常消息 `urllib.error.HTTPError: HTTP Error 403: Forbidden`。真实正文缺失，`first_seen_at`、`recorded_at`、SHA-256 和原文保存位置均缺失。Issue 中记载的发布时刻为 2026-10-28T18:00:00Z。 [请求的官方声明](https://www.federalreserve.gov/newsevents/pressreleases/monetary20261028a.htm)
+2026-11-30T02:16:48.149809Z，Python `urllib.request` 公开 HTTPS GET 返回 `urllib.error.HTTPError: HTTP Error 403: Forbidden`。随后经所有者批准，使用 `curl` 对同一官方 URL 执行只读获取，返回 HTTP 200。本次归档使用既有响应文件，首次接收时间取自原始文件落盘的 UTC mtime。 [Federal Reserve 官方声明](https://www.federalreserve.gov/newsevents/pressreleases/monetary20261028a.htm)
 
-现有工作树与主仓库的本地数据目录未找到可用的同期 bStocks 采集或 Parquet 数据。同期行情关联缺失，未发起行情请求。真实正文存档、人工定位核对与同期行情关联仍是 P1 验收阻断项。
+| 字段 | 核验结果 |
+| --- | --- |
+| 本地审计副本 | `E:/github_prj/QuantOs/data/p1-fomc/statement.html`，83,055 字节 |
+| 完整页面 SHA-256 | `59c21dc7b8ee70bfdd9ef9de8a15b540fa7401bfd9a4379758f9926f3dc7ca1b` |
+| 正文截取范围 | 零基、右开字节区间 `[71540:72722]`，1,182 字节 |
+| 正文 SHA-256 / `version_id` | `c1a58ed9cf669a729807068c3d0eb8c903a6886d25f78aa7c6a00534a2b2552b` |
+| `revision` / `supersedes_version_id` | `1` / `null` |
+| `published_at` | `2026-10-28T18:00:00Z`（原页标注 2:00 p.m. EDT） |
+| `first_seen_at` | `2026-11-30T02:36:09.263470Z` |
+| `recorded_at` | `2026-11-30T02:46:00.268472Z` |
+| `available_at` | `2026-11-30T02:46:00.268472Z` |
+| 本地归档 BLOB | `E:/github_prj/QuantOs/data/p1-fomc/statements.duckdb`，`quantos_fomc_statements` |
+
+连续片段从投票开场段起，到反对票段末尾止，保留原始换行、实体和 `<p>&nbsp;</p>` 排版段。原页副本、DuckDB 和样例输出 `evidence.json` 均位于本地忽略目录。归档回读的字节与片段一致，重复录入保留首次记录，在 `available_at` 前一微秒查询返回不可用。
+
+按 `fomc-html-paragraph-v1` 的正文段落编号核对下列短引文。归属为 Board of Governors of the Federal Reserve System。 [声明原页](https://www.federalreserve.gov/newsevents/pressreleases/monetary20261028a.htm)
+
+| 段落 | 核对字段 | 短引文 |
+| --- | --- | --- |
+| 1 | 10–2 投票 | “10 – 2 vote” |
+| 2 | 目标区间维持在 3.75%–4.00% | “maintain the target range for the federal funds rate at 3-3/4 to 4 percent” |
+| 5 | 两名委员反对并倾向加息 0.25 个百分点 | “Lisa D. Cook and Beth M. Hammack” |
+
+第 2 段生成的 `Evidence`（`EVENT`，方向分 0）与 `EvidenceLink`（`OBSERVATION` / `CONTEXT`）共用证据 ID `a5464a08efbd328c1577c930bdf146201d4220dc35da083b338e350884a74a9e`。以该段落序号构建 `FomcStatementEvidenceProvider`，可用 `collect_evidence(instrument="FOMC", as_of=version.available_at, context={})` 重读该观察，并用 `evidence_link(version.available_at, version_id=version.version_id)` 重读精确版本链接。
+
+同期 bStocks 行情仍缺失。本次只验证真实声明归档和段落回链，**P1 未验收**。下一验收点为人工复核并在同一 `as_of` 下关联获准且实际可用的同期行情。
 
 ## 本地接口
 
-`FomcArchive.record` 接受人工核对过的 UTF-8 正文片段，按原始字节计算 SHA-256 并保存。输入应为直接从响应截取的完整连续 HTML 段落，保留原始字节、实体和换行。操作人在完整接收时捕获真实 UTC `first_seen_at`，归档在写入时取得 `recorded_at`。正文片段 SHA-256 是版本 ID。规范 URI 与版本 ID 共同定位 DuckDB 表 `quantos_fomc_statements` 中的原始 BLOB。文件位于仓库忽略的 `data/` 目录，原文和版本元数据同一事务写入。行情继续由现有 Parquet 目录和 `AnalyticalCatalog.query_as_of` 读取。
+`FomcArchive.record` 接受人工核对过的 UTF-8 正文片段，按原始字节计算 SHA-256 并保存。输入应为直接从响应截取的完整连续 HTML 段落，保留原始字节、实体和换行。提取时只给规范化后含内容的段落编号。只含空白段落的片段无法入库。操作人在完整接收时捕获真实 UTC `first_seen_at`，归档在写入时取得 `recorded_at`。正文片段 SHA-256 是版本 ID。规范 URI 与版本 ID 共同定位 DuckDB 表 `quantos_fomc_statements` 中的原始 BLOB。文件位于仓库忽略的 `data/` 目录，原文和版本元数据同一事务写入。行情继续由现有 Parquet 目录和 `AnalyticalCatalog.query_as_of` 读取。
 
 归档比较前将时钟转为 UTC，按 `max(published_at, first_seen_at, recorded_at)` 控制可见性。新哈希的修订须显式引用当前版本，冲突写入由 DuckDB 唯一约束拒绝。相同 URI 和哈希的重试返回已有记录，保留原始时钟和版本关联。相同字节再现也复用原记录。可按截止点获取当时最新版本，或加上版本 ID 回读精确引文。
 
