@@ -8,6 +8,7 @@ import os
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any
 
 from binance_sdk_spot.spot import (
@@ -134,6 +135,14 @@ def _select_instruments(
     return selected
 
 
+def _transport_event(event: str, connection_id: str, *_payload: Any) -> None:
+    print(
+        f"ws_event={event} observed_at_utc={datetime.now(UTC).isoformat()} "
+        f"connection_id={connection_id}",
+        flush=True,
+    )
+
+
 async def collect_stream(
     *,
     csv_path: str,
@@ -164,12 +173,28 @@ async def collect_stream(
         stream_url=os.getenv("STREAM_URL", SPOT_WS_STREAMS_PROD_URL)
     )
     client = Spot(config_ws_streams=ws_config)
-    connection = None
     handles: list[Any] = []
     state = LiveBasisState()
 
+    streams = client.websocket_streams
+    # The generated market subscriptions select the empty URL path in SDK 14.
+    if hasattr(streams, "url_paths") and streams.url_paths is None:
+        streams.url_paths = [""]
+    terminal_close = asyncio.Event()
     try:
-        connection = await client.websocket_streams.create_connection()
+        connection = await streams.create_connection()
+        if connection is None:
+            _transport_event("connect_failed", "-")
+            raise ConnectionError("WebSocket connection could not be established")
+
+        if hasattr(connection, "on_connection"):
+            for socket in connection.connections:
+                for event in ("open", "ping", "pong", "reconnect", "error", "close"):
+                    callback = partial(_transport_event, event, socket.id)
+                    connection.on_connection(event, callback, socket)
+                connection.on_connection("close", terminal_close.set, socket)
+        else:
+            _transport_event("callbacks_unavailable", "-")
 
         for instrument in instruments:
             book_stream = await connection.book_ticker(symbol=instrument.symbol.lower())
@@ -188,7 +213,13 @@ async def collect_stream(
         deadline = None if duration_seconds <= 0 else loop.time() + duration_seconds
 
         while deadline is None or loop.time() < deadline:
-            await asyncio.sleep(sample_seconds)
+            if not terminal_close.is_set():
+                try:
+                    await asyncio.wait_for(terminal_close.wait(), timeout=sample_seconds)
+                except TimeoutError:
+                    pass
+            if terminal_close.is_set():
+                raise ConnectionError("WebSocket closed during collection")
             observations = state.observations(instruments)
             append_snapshot_csv(observations, csv_path)
             summary = summarize(observations)
@@ -198,8 +229,8 @@ async def collect_stream(
                 f"max_gross_edge={summary.max_gross_convergence_edge_bps:.2f}bps"
             )
     finally:
-        if connection is not None:
-            await connection.close_connection(close_session=True)
+        _transport_event("cleanup_requested", "-")
+        await streams.close_connection(close_session=True)
 
 
 def _parser() -> argparse.ArgumentParser:
