@@ -61,6 +61,11 @@ its age. The health report measures quote age. Connection status requires separa
    already received at sampling. Old REST batches recorded time before per-symbol responses.
    Rows with neither a verified pair time nor a stream update ID remain archived and
    unavailable for historical decisions. Re-exporting such rows cannot recover their clock.
+   The catalog takes the later of the established availability and `observed_at_utc` at
+   its original precision. The latter must include a UTC offset and agree with
+   `observed_timestamp_ms` after truncation to milliseconds. A missing ISO timestamp uses
+   the millisecond sample time. A malformed or inconsistent ISO timestamp leaves both
+   records unavailable.
 3. Continue an old stream CSV when its update IDs preserve the timing contract. Start a fresh
    CSV for REST or streams with missing IDs so the explicit availability column can be saved.
    For a mixed archive, keep new captures in a versioned file. The offline research command
@@ -95,6 +100,9 @@ the earlier registered pair readable, including after reopening the catalog. Ret
 reuses files with the same bytes. The output directory retains earlier versions for audit
 and can also contain unreferenced files after an interrupted import. Existing fixed-name
 files and older catalogs remain readable at their recorded paths.
+To apply the full-precision availability rule to previously registered captures, re-import
+the original CSV in a fresh catalog and directory. This preserves prior Parquet versions
+and the historical reports that reference them.
 
 ## Quality semantics
 
