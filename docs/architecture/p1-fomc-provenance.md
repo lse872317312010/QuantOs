@@ -31,7 +31,7 @@
 
 第 2 段生成的 `Evidence`（`EVENT`，方向分 0）与 `EvidenceLink`（`OBSERVATION` / `CONTEXT`）共用证据 ID `a5464a08efbd328c1577c930bdf146201d4220dc35da083b338e350884a74a9e`。以该段落序号构建 `FomcStatementEvidenceProvider`，可用 `collect_evidence(instrument="FOMC", as_of=version.available_at, context={})` 重读该观察，并用 `evidence_link(version.available_at, version_id=version.version_id)` 重读精确版本链接。
 
-2026-10-28 FOMC 当日的同期行情仍缺失；2026-11-30 已另采集当前 SPYBUSDT 配对样本（见下节），可在同一 `as_of` 下与已归档声明联读，但它不是 FOMC 当日行情。**P1 未验收**，验收范围待所有者确认。
+2026-10-28 FOMC 当日的同期行情仍缺失；2026-11-30 已另采集当前 SPYBUSDT 配对样本（见下节），可在同一 `as_of` 下与已归档声明联读，但它不是 FOMC 当日行情。2026-12-01，[所有者确认](https://github.com/lse872317312010/QuantOs/issues/23#issuecomment-7301677227)接受该共同截止点作为 P1 对应行情口径。
 
 ## 2026-11-30 当前配对行情样本
 
@@ -52,7 +52,13 @@
 | `as_of` 快照 | `2026-11-30T06:46:08.775Z`：bid `734.89` / ask `734.92` / reference `735.04` |
 | 质量 | book `HEALTHY`（freshness 0.151 s）、reference `HEALTHY`（1.301 s） |
 
-在同一 `as_of` 下，已归档 FOMC 版本 `c1a58ed9cf669a729807068c3d0eb8c903a6886d25f78aa7c6a00534a2b2552b`（`available_at` 2026-11-30T02:46:00.268472Z）仍可读；第 2 段证据 ID 为 `a5464a08efbd328c1577c930bdf146201d4220dc35da083b338e350884a74a9e`。这证明来源与行情可以在同一截止点联读，但**行情是 2026-11-30 当前样本，不是 2026-10-28 FOMC 当日行情**，不能用于事件时点反应或因果结论。P1 是否以该样本验收，待所有者确认。
+在同一 `as_of` 下，已归档 FOMC 版本 `c1a58ed9cf669a729807068c3d0eb8c903a6886d25f78aa7c6a00534a2b2552b`（`available_at` 2026-11-30T02:46:00.268472Z）仍可读；第 2 段证据 ID 为 `a5464a08efbd328c1577c930bdf146201d4220dc35da083b338e350884a74a9e`。这证明来源与行情可以在同一截止点联读，但**行情是 2026-11-30 当前样本，不是 2026-10-28 FOMC 当日行情**，不能用于事件时点反应或因果结论。
+
+## 故障与修订验证
+
+- `tests/test_fomc_provenance.py` 覆盖晚到修订在可用边界前后的可见性、精确版本段落回链、转载来源家族和损坏输入的降级。
+- `tests/test_streaming.py::test_flat_quotes_and_silent_streams_replay_with_distinct_freshness` 将价格固定，分别停止注入盘口与参考价消息。经过 CSV、Parquet 和快照读取，两路健康状态依次为健康/健康、陈旧/健康、陈旧/陈旧。
+- 最后一项模拟消息停止，可验证报价年龄的降级。将静默归因于传输断开仍需独立的连接生命周期记录；仅凭报价年龄无法确认断开原因。当前记录保留这一限制。
 
 ## 本地接口
 
