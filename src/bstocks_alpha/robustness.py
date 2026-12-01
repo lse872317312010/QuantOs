@@ -63,23 +63,14 @@ def threshold_stability_report(
         return pl.DataFrame()
 
     daily_all = pl.concat(daily_frames, how="vertical_relaxed")
-    grouped_daily: dict[tuple[object, ...], list[dict[str, object]]] = defaultdict(list)
-    for row in daily_all.to_dicts():
-        key = (
-            row["sample"],
-            row["horizon_s"],
-            row["market_session"],
-            row["preferred_side"],
-            row["threshold_bps"],
-        )
-        grouped_daily[key].append(row)
+    grouped_daily = daily_all.group_by("sample", *GROUP_KEYS, "threshold_bps", maintain_order=True)
 
     summaries: dict[tuple[object, ...], dict[str, object]] = {}
     train_p_values: dict[tuple[object, ...], float] = {}
 
-    for key, rows in grouped_daily.items():
+    for key, rows in grouped_daily:
         sample, horizon_s, session, side, threshold = key
-        values = np.asarray([float(row["daily_mean_net_bps"]) for row in rows], dtype=np.float64)
+        values = rows["daily_mean_net_bps"].cast(pl.Float64).to_numpy()
         candidate_key = (horizon_s, session, side, threshold)
         prefix = str(sample).lower()
         summary = summaries.setdefault(
@@ -106,7 +97,7 @@ def threshold_stability_report(
         summary.update(
             {
                 f"{prefix}_market_dates": len(values),
-                f"{prefix}_matched_trades": sum(int(row["matched_trades"]) for row in rows),
+                f"{prefix}_matched_trades": sum(map(int, rows["matched_trades"])),
                 f"{prefix}_mean_daily_net_bps": float(values.mean()),
                 f"{prefix}_median_daily_net_bps": float(np.median(values)),
                 f"{prefix}_positive_day_rate": float((values > 0).mean()),

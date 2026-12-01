@@ -11,7 +11,10 @@ rather than reimplement generic infrastructure.
 | Columnar analytics | Polars | Direct use |
 | Local analytical query engine | DuckDB | Direct use |
 | Immutable analytical datasets | Parquet / PyArrow | Direct use |
-| Statistical primitives | SciPy / NumPy | Direct use |
+| Date-cluster percentile intervals, t-tests and FDR | SciPy / NumPy | Direct use on daily observations grouped by Polars |
+| Automated factor research | RD-Agent / Qlib | Run upstream experiments when needed and link their versioned results to local hypotheses |
+| Interactive data exploration | DuckDB SQL over local files; OpenBB for a future interactive workspace | Use the existing SQL engine today. Integrate a viewer only when the review workflow requires it |
+| Probability scoring | scikit-learn metrics | Use standard scores when mature labels are available. QuantOs owns label eligibility, benchmarks and evidence links |
 | Portfolio analysis / walk-forward CV | skfolio | Direct use where applicable |
 | Fast research/backtest exploration | VectorBT | Optional research tool |
 | Event-driven execution validation | NautilusTrader | Optional downstream validation only |
