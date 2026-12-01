@@ -105,6 +105,57 @@ def write_capture(path, price, delay=0, header=CAPTURE_HEADER):
     )
 
 
+@pytest.mark.parametrize(("capture_time", "available_delay_ms", "update_id", "expected"), [
+    ("2026-11-30T06:46:08.774783+00:00", 0, "", 783),
+    ("2026-11-30T14:46:08.774783+08:00", 0, "", 783),
+    ("2026-11-30T06:46:08.774783Z", 1, "", 1000),
+    ("2026-11-30T06:46:08.774783Z", None, "7", 783),
+    ("2026-11-30T06:46:08.774783Z", None, "", None),
+    ("", 0, "", 0),
+    ("2026-11-30T06:46:08.774783", 0, "", None),
+    ("2026-11-30T06:46:08.775783Z", 0, "", None),
+    ("invalid", 0, "", None),
+])
+def test_capture_availability_preserves_precise_clock(
+    tmp_path, capture_time, available_delay_ms, update_id, expected,
+):
+    # The exact receipt is later than its legacy millisecond representation.
+    observed = datetime(2026, 11, 30, 6, 46, 8, 774000, UTC)
+    observed_ms = 1_796_021_168_774
+    available_ms = "" if available_delay_ms is None else observed_ms + available_delay_ms
+    source = tmp_path / "capture.csv"
+    source.write_text(
+        f"{CAPTURE_HEADER},observed_at_utc,available_timestamp_ms\n"
+        f"{observed_ms},X,X,X,10,12,11,1,11,{observed_ms},0,1,0,0,{update_id},"
+        f"{capture_time},{available_ms}\n",
+    )
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    register_basis_csv(catalog, source, output_dir=tmp_path / "parquet")
+    sources = (
+        SnapshotSourceQuery(BOOK_SOURCE_ID, "ts_event", "instrument_id", ("bid",)),
+        SnapshotSourceQuery(REFERENCE_SOURCE_ID, "ts_event", "instrument_id", ("reference_price",)),
+    )
+    builder = SnapshotBuilder(catalog)
+    cutoff = observed + timedelta(microseconds=expected if expected is not None else 2000)
+    source_ids = (BOOK_SOURCE_ID, REFERENCE_SOURCE_ID)
+    early = cutoff - timedelta(microseconds=1)
+
+    assert builder.build("X.BINANCE", as_of=early, sources=sources).values == {}
+    snapshot = builder.build("X.BINANCE", as_of=cutoff, sources=sources)
+    health = {report.source_id: report.state for report in catalog_health(catalog, as_of=cutoff)}
+    if expected is None:
+        assert snapshot.values == {}
+        assert health == dict.fromkeys(source_ids, DataQualityState.UNAVAILABLE)
+    else:
+        assert snapshot.values == {"bid": 10, "reference_price": 11}
+        assert health == dict.fromkeys(source_ids, DataQualityState.HEALTHY)
+        for source_id in source_ids:
+            rows = catalog.query_as_of(
+                source_id, as_of=cutoff, timestamp_column="ts_event", columns=("ts_available",),
+            )
+            assert rows == [{"ts_available": cutoff}]
+
+
 def test_failed_second_export_preserves_both_previous_files(tmp_path):
     path = tmp_path / "capture.csv"
     catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")

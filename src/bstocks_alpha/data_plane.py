@@ -50,20 +50,41 @@ def register_basis_csv(
             f"COALESCE(CAST(available_timestamp_ms AS BIGINT), {legacy_sample})"
             if "available_timestamp_ms" in columns else legacy_sample
         )
+        csv_types = ""
+        capture_time = "ts_observed_ms"
+        if "observed_at_utc" in columns:
+            csv_types = ", types = {'observed_at_utc': 'VARCHAR'}"
+            # Keep the original text so a missing timezone cannot be supplied by DuckDB.
+            capture_time = """
+                CASE
+                    WHEN NULLIF(trim(observed_at_utc), '') IS NULL THEN ts_observed_ms
+                    WHEN regexp_matches(trim(observed_at_utc), '(Z|[+-][0-9]{2}:[0-9]{2})$')
+                    THEN TRY_CAST(observed_at_utc AS TIMESTAMPTZ)
+                END
+            """
         con.execute(
             f"""
             CREATE TEMP TABLE basis AS
+            WITH captures AS (
+                SELECT
+                    *,
+                    row_number() OVER () AS capture_sequence,
+                    make_timestamptz(observed_timestamp_ms::BIGINT * 1000) AS ts_observed_ms,
+                    {available_ms} AS known_ms,
+                    {capture_time} AS ts_capture
+                FROM read_csv_auto(?, header = true{csv_types})
+            )
             SELECT
                 *,
                 symbol || '.BINANCE' AS instrument_id,
-                row_number() OVER () AS capture_sequence,
                 to_timestamp((observed_timestamp_ms - book_age_ms) / 1000.0) AS ts_book,
-                {available_ms} AS known_ms,
-                CASE WHEN known_ms IS NOT NULL THEN
-                    to_timestamp(greatest(known_ms, observed_timestamp_ms) / 1000.0)
+                CASE
+                    WHEN known_ms IS NOT NULL
+                         AND date_trunc('milliseconds', ts_capture) = ts_observed_ms
+                    THEN greatest(make_timestamptz(known_ms::BIGINT * 1000), ts_capture)
                 END AS ts_available,
                 to_timestamp(reference_timestamp_ms / 1000.0) AS ts_reference
-            FROM read_csv_auto(?, header = true)
+            FROM captures
             """,
             [str(source)],
         )
