@@ -89,3 +89,56 @@ def test_flat_quotes_and_silent_streams_replay_with_distinct_freshness(tmp_path)
                                  sources=sources)
         assert snapshot.values == {"bid": 99, "book_update_id": 6, "reference_price": 100}
         assert tuple(item.state for item in snapshot.quality) == states
+
+
+@pytest.mark.parametrize("peer_closes", [False, True])
+def test_transport_evidence_from_local_websocket(tmp_path, monkeypatch, capsys, peer_closes):
+    import asyncio
+
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    from bstocks_alpha import streaming
+
+    async def serve(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        subscriptions = 0
+        async for message in ws:
+            if message.type == web.WSMsgType.TEXT:
+                subscriptions += 1
+                await ws.send_json({"id": message.json()["id"], "result": None})
+                if subscriptions == 2:
+                    await ws.ping(b"private-test-payload")
+                    if peer_closes:
+                        await ws.close()
+        return ws
+
+    async def run():
+        app = web.Application()
+        app.router.add_get("/stream", serve)
+        async with TestServer(app) as server:
+            monkeypatch.setenv("STREAM_URL", str(server.make_url("/stream")).replace("http:", "ws:"))
+            monkeypatch.setattr(streaming, "discover_bstocks", lambda **kwargs: [instrument()])
+            call = streaming.collect_stream(csv_path=str(tmp_path / "samples.csv"),
+                                            subscription_delay_seconds=0.25,
+                                            duration_seconds=0.1, sample_seconds=0.05)
+            async with asyncio.timeout(5):
+                if peer_closes:
+                    with pytest.raises(ConnectionError, match="closed during collection"):
+                        await call
+                else:
+                    await call
+
+    asyncio.run(run())
+    lines = capsys.readouterr().out.splitlines()
+    events = [dict(part.split("=", 1) for part in line.split())
+              for line in lines if line.startswith("ws_event=")]
+    labels = [row["ws_event"] for row in events]
+    assert labels.count("open") == labels.count("close") == 1
+    assert labels.index("open") < labels.index("ping") < labels.index("close")
+    assert (labels.index("close") < labels.index("cleanup_requested")) == peer_closes
+    assert len({row["connection_id"] for row in events if row["ws_event"] != "cleanup_requested"}) == 1
+    assert all(datetime.fromisoformat(row["observed_at_utc"]).utcoffset().total_seconds() == 0
+               for row in events)
+    assert not any("private-test-payload" in line for line in lines)
