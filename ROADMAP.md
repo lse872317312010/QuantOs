@@ -217,8 +217,8 @@ P0–P6 是验收门槛而不是工期承诺。P0 已验收（2026-11-30）；P1
 
 - [ ] 先明确部署配置、责任人、启停、运行预算、异常恢复、缓存/增量更新及数据健康；获得实际授权后验证持续运行，不默认开启服务或付费任务。
 - [ ] 默认 Asia/Shanghai 审阅窗口与可配置摘要，重要变化触发研究，避免逐 tick 调用 LLM 或全量重算；对调用量、实验量、计算和费用设显式限制。
-- [ ] 以已验证闭环为基础，再扩展第二资料/市场、跨资产风险、交互式 API/dashboard、研究探索与历史浏览；按人类决策价值和可测收益排序。
-- [ ] 可选研究代理（TradingAgents、RD-Agent/Qlib 等）仅作为经评估的隔离提供方；不重建核心，不自动训练或推广未验证模型。
+- [ ] 以已验证闭环为基础，再扩展第二资料/市场、跨资产风险、通过上游工作台浏览研究结果与历史记录；按人类决策价值和可测收益排序。
+- [ ] 可选研究代理（RD-Agent/Qlib）仅作为经评估的隔离提供方；不重建核心，不自动训练或推广未验证模型。
 - [ ] 动作适配器不属于本轮交付，任何资金操作需独立批准及真实权限隔离。
 
 **退出证据：** 经授权的真实运行记录、健康与失败恢复演示、成本/人工负担记录、相对简单基准的改进证据；第二市场用现有核心接口接入。无授权则保留离线运行，不标记已部署。
@@ -233,7 +233,7 @@ P0–P6 是验收门槛而不是工期承诺。P0 已验收（2026-11-30）；P1
 | 假设与登记 | #16 学习协议、现有 journal、成熟事务存储 | P0 与 P3 验收，明确唯一权威记录 |
 | 编排 | workspace；LangGraph（候选） | 最小流程先接通，再按缺口引入 |
 | 验证与追踪 | 现有 bStocks、SciPy/skfolio；MLflow/成熟回放（候选） | P4 前冻结规格并评估兼容性 |
-| 自动研究 | TradingAgents、RD-Agent/Qlib（候选） | P6 后置、隔离评估 |
+| 自动研究 | RD-Agent/Qlib（按需使用上游工作流） | P6 后置、隔离评估 |
 
 候选不是已安装或已验证的技术承诺。新增通用能力先查上游；记录实际版本、许可证、适用边界、成本、迁移/退出方案，按 C03 处理 ADR。不得因技术选型延误最小闭环。
 
@@ -356,16 +356,11 @@ Deliver:
 - [x] ranked human-review decision slate;
 - [x] Markdown analyst brief;
 - [x] decision journal integration;
-- [ ] dashboard / API;
-- [ ] market overview;
-- [ ] interactive candidate detail / evidence tree;
-- [ ] risk dashboard;
-- [ ] research explorer;
-- [ ] alerts delivery;
-- [ ] decision-history browser.
+- [ ] expose versioned evidence, risk and decision records to an upstream viewer when interactive review is needed;
+- [ ] alerts delivery.
 
 Exit criterion:
-daily market review can be performed primarily inside QuantOs.
+the analyst can review QuantOs evidence and decision history in the existing brief or their chosen viewer.
 
 ## Phase G — optional action adapters
 

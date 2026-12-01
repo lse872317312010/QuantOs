@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
-
 import numpy as np
 import polars as pl
+from scipy.stats import bootstrap
 
 BOOTSTRAP_GROUP_KEYS = (
     "sample",
@@ -85,22 +84,16 @@ def date_cluster_bootstrap(
     if missing:
         raise ValueError(f"Bootstrap input missing required columns: {missing}")
 
-    grouped: dict[tuple[object, ...], list[dict[str, object]]] = defaultdict(list)
-    for row in daily.to_dicts():
-        key = tuple(row[column] for column in BOOTSTRAP_GROUP_KEYS)
-        grouped[key].append(row)
-
-    alpha = (1.0 - confidence) / 2.0
+    grouped = daily.partition_by(BOOTSTRAP_GROUP_KEYS, as_dict=True)
     rows: list[dict[str, object]] = []
 
     ordered_groups = sorted(grouped.items(), key=lambda item: tuple(str(value) for value in item[0]))
     for group_index, (key, group_rows) in enumerate(ordered_groups):
-        values = np.asarray(
-            [float(row["daily_mean_net_bps"]) for row in group_rows],
-            dtype=np.float64,
-        )
+        if group_rows["daily_mean_net_bps"].null_count() or group_rows["matched_trades"].null_count():
+            raise TypeError("daily_mean_net_bps and matched_trades require numeric values")
+        values = group_rows["daily_mean_net_bps"].cast(pl.Float64).to_numpy()
         market_dates = len(values)
-        matched_trades = sum(int(row["matched_trades"]) for row in group_rows)
+        matched_trades = sum(map(int, group_rows["matched_trades"]))
         mean_daily = float(values.mean())
         median_daily = float(np.median(values))
         positive_day_rate = float((values > 0).mean())
@@ -112,16 +105,15 @@ def date_cluster_bootstrap(
 
         if market_dates >= min_dates:
             rng = np.random.default_rng(seed + group_index)
-            sample_indices = rng.integers(
-                0,
-                market_dates,
-                size=(resamples, market_dates),
-            )
-            bootstrap_means = values[sample_indices].mean(axis=1)
-            low, high = (
-                float(value)
-                for value in np.quantile(bootstrap_means, [alpha, 1.0 - alpha])
-            )
+            if resamples == 1:
+                # A single draw has a point interval and no estimable standard error.
+                low = high = float(rng.choice(values, size=market_dates).mean())
+            else:
+                interval = bootstrap(
+                    (values,), np.mean, n_resamples=resamples, confidence_level=confidence,
+                    method="percentile", rng=rng,
+                ).confidence_interval
+                low, high = float(interval.low), float(interval.high)
             excludes_zero = low > 0 or high < 0
             status = "OK"
 

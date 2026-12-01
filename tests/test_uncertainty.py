@@ -75,3 +75,22 @@ def test_date_cluster_bootstrap_marks_small_samples_insufficient() -> None:
     assert result["ci_low_bps"] is None
     assert result["ci_high_bps"] is None
     assert result["ci_excludes_zero"] is None
+
+
+@pytest.mark.parametrize(("resamples", "expected"), [(1, (0.6, 0.6)), (53, (-2.44, 5.2))])
+def test_seeded_percentile_interval(resamples, expected):
+    daily = daily_net_summary(pl.DataFrame([
+        outcome(f"2026-09-{day:02d}", value)
+        for day, value in enumerate([-8.0, -2.0, 1.0, 5.0, 13.0], 20)
+    ]))
+    row = date_cluster_bootstrap(
+        daily, resamples=resamples, confidence=0.8, seed=123,
+    ).to_dicts()[0]
+    assert (row["ci_low_bps"], row["ci_high_bps"]) == pytest.approx(expected)
+
+
+def test_cluster_trade_count_exceeds_int64_without_wrapping():
+    daily = daily_net_summary(pl.DataFrame([
+        outcome("2026-09-20", 1.0), outcome("2026-09-21", 2.0),
+    ])).with_columns(pl.lit(2**62, dtype=pl.Int64).alias("matched_trades"))
+    assert date_cluster_bootstrap(daily)["matched_trades"].item() == 2**63
