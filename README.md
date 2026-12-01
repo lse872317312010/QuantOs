@@ -23,26 +23,14 @@ Automatic order submission and autonomous capital allocation are not the product
 
 ## Architecture
 
-The platform is organized around a decision pipeline:
+[系统架构图与模块职责](docs/architecture/system-platform.md)说明两条路径如何共用同一套来源和证据。
 
-    source connectors
-        -> canonical data / storage
-        -> market state / features
-        -> research and model evidence
-        -> regime / risk / portfolio context
-        -> decision synthesis
-        -> analyst workspace / alerts
-        -> human decision
-        -> optional downstream action adapter
+| 路径 | 当前能力 | 下一项验收 |
+| --- | --- | --- |
+| 人工审阅 | 行情时点快照与资料引用进入证据收集，独立风险检查参与决策合成，输出审阅快照和 Markdown 简报。 | 按 P1 核验来源和现场连接健康。 |
+| 投资学习 | 假设、预测和结果类型已实现，可校验依据是否在登记时可用、结果是否成熟。 | 按 P2–P5 接通反证检索、事务登记、独立验证和真实到期复盘。 |
 
-The core output is not an order. It is an auditable decision snapshot containing evidence,
-confidence, risk, alternatives and timestamps.
-
-See:
-
-- `docs/architecture/system-platform.md`
-- `docs/decisions/0002-human-in-the-loop-platform.md`
-- `ROADMAP.md`
+运行和验收状态见 [ROADMAP.md](ROADMAP.md)。
 
 ## Core packages
 
@@ -118,7 +106,7 @@ It currently provides:
 7. repeated walk-forward out-of-sample validation;
 8. machine-readable research promotion states.
 
-This subsystem produces research evidence that will be adapted into the generic decision platform.
+The existing bStocks evidence providers expose paired quotes and time-stamped research promotion results to the review workspace.
 These are implemented research capabilities, not evidence of a continuously deployed service or
 validated investment performance. See the acceptance gates in `ROADMAP.md`.
 
@@ -169,7 +157,7 @@ the original observations, historical settings and a separately versioned replay
 
 优先完成可信的持续学习闭环，而不是同时扩大框架、市场或执行深度。复用现有平台，按 `ROADMAP.md` 的 P0–P6 顺序推进：正确性 → 一类获准资料 → 时序记忆 → 研究与登记 → 可复现验证 → 到期案例 → 有证据的扩展。
 
-连续学习协议仍须按其 PR 状态审查；文档、类型和测试不能替代实际数据接入、服务部署与端到端观察。当前架构层与已实现能力保留，不因路线调整重建第二个平台。
+学习协议已进入主线；持久登记和首个真实前向案例仍须按路线图验收。
 
 ## Design rules
 
@@ -220,7 +208,8 @@ Governance:
 
 Architecture:
 
-- `docs/architecture/system-platform.md`
+- [系统架构与记录职责](docs/architecture/system-platform.md)
+- [学习协议与验证流程](docs/architecture/continuous-learning.md)
 
 Architecture decisions:
 

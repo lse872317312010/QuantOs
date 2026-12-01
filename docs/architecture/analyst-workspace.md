@@ -2,22 +2,20 @@
 
 ## Goal
 
-The first workspace layer validates the daily analytical workflow before a web UI is chosen.
+The workspace assembles the evidence, risk and review snapshot a person needs for a decision.
 
-A review session runs:
+For each watchlist instrument, the review engine collects evidence, runs risk checks and
+synthesizes a ranked decision snapshot. It returns the snapshot and provider failures in a
+`ReviewSession`. The Markdown renderer consumes that session. When a journal is configured,
+the engine also appends the snapshot, whose failure notes identify the affected providers;
+the detailed failure messages are carried separately in the session.
 
-    watchlist
-      -> evidence providers
-      -> risk providers
-      -> decision synthesis
-      -> ranked decision slate
-      -> journal
-      -> human-readable brief
+## Presentation boundary
 
-## Why this comes before a dashboard
-
-The platform should stabilize the review workflow and contracts before choosing presentation
-technology. A dashboard can later consume the same ReviewSession / DecisionSnapshot objects.
+The current review output is a Markdown brief. DuckDB SQL supports ad hoc inspection of local
+research data. If a future review needs interactive exploration, evaluate an upstream viewer
+against this workflow. The journal owns the review snapshot, and the learning workflow has a
+separate requirement for durable forecast registration. [System architecture](system-platform.md)
 
 ## Failure behavior
 
@@ -33,8 +31,9 @@ its batch only after every item passes the cutoff. Configured risk checks are ma
 
 The decision journal records UTC review and evidence times. An evidence producer can provide
 `available_at` for delayed receipt or revision. For a directly observed input, the default is
-`observed_at`. Snapshot-backed evidence retains its source observation time. An event announced
-for a future date can be evidence now when its observation and availability are known now.
+`observed_at`. Evidence derived from a market snapshot or quality report may carry that snapshot or report
+cutoff. Inspect the underlying source rows for the original quote and receipt clocks. An event
+announced for a future date can be evidence now when its observation and availability are known now.
 
 Historical journals keep their original contents. A legacy candidate whose source availability
 or completed risk checks cannot be established remains unverified. To compare a reconstructed

@@ -1,181 +1,78 @@
-# QuantOs system architecture — decision-support platform
+# QuantOs 系统架构
 
-## Product definition
+QuantOs 帮助人回答两个问题：**在某个时刻，我根据什么作了判断？结果揭晓后，我应该修改哪条假设？** 现有 Python 模块化单体已经能生成带证据、风险和失败信息的审阅简报。把一次判断变成可复查的前向案例，还需要把预测在事前持久登记，再关联到期结果。
 
-QuantOs is a **human-in-the-loop market analysis and decision-support platform**.
+## 从来源到人工复盘
 
-Its primary job is not to place orders. Its primary job is to continuously transform heterogeneous
-market information into an auditable decision view:
+实线表示主线已经实现的接口或可组合的数据路径，虚线表示仍待集成和验收的学习流程。图中的行情与声明可以分别读取；使用同一截止时刻联读时，调用方仍须明确标的与上下文。
 
-    raw data
-        -> normalized market state
-        -> features and research evidence
-        -> regime / risk / portfolio context
-        -> ranked decision candidates
-        -> explanation, alternatives and alerts
-        -> human decision
+```mermaid
+flowchart TD
+    quotes["bStocks 盘口与参考价"] --> market["Parquet 与时点行情快照"]
+    statement["FOMC 获准正文"] --> archive["正文版本与段落引用"]
+    market --> evidence["证据收集"]
+    archive --> evidence
+    market --> risk["风险与组合上下文"]
+    evidence --> risk
+    evidence --> review["审阅快照与人工简报"]
+    risk --> review
+    archive -.-> retrieval["按时点检索支持与反证"]
+    evidence -.-> retrieval
+    retrieval -.-> forecast["人工审阅假设与事前登记"]
+    review -.-> forecast
+    forecast -.-> outcome["到期标签与案例复盘"]
+    outcome -.-> retrieval
+```
 
-Execution, when present, is downstream and optional. The architecture must remain useful even when
-no broker or exchange account is connected.
+### 当前模块如何交接
 
-## Design principles
+| 边界 | 输入与输出 | 谁负责 |
+| --- | --- | --- |
+| 市场适配 → 数据目录 | Binance SDK 读取盘口和参考价，采样器保存两路接收年龄；导入器把配对 CSV 发布为两份内容寻址的 Parquet，并在一次 DuckDB 事务中登记两份来源。 | 市场字段和配对语义在 [bStocks 导入器](../../src/bstocks_alpha/data_plane.py)。通用[数据目录](../../src/quantos/data/catalog.py)按来源、标的和截止时刻查询。 |
+| 获准正文 → 证据 | FOMC 正文片段按原始字节和版本存入 DuckDB；提供方按截止时刻取版本和段落，并保留来源家族、段号与提取器版本。声明段落以背景观察进入研究。 | [原文归档](../../src/quantos/data/fomc.py)负责内容与版本；[FOMC 证据适配器](../../src/quantos/evidence/fomc.py)负责引用。 |
+| 行情与研究 → 证据 | 行情快照可生成盘口与参考价证据；带可用时间的历史研究结果可生成策略证据。同一标的可以同时出现支持、反对和背景材料。 | [bStocks 证据提供方](../../src/bstocks_alpha/evidence.py)实现通用[提供方接口](../../src/quantos/interfaces.py)。新增市场沿用这个方向接入。 |
+| 证据与风险 → 人工审阅 | 调用方把标的、UTC 截止时刻和逐标的上下文交给 `AnalystReviewEngine.review`。它收集证据、执行独立风险检查、生成决策快照，可追加 JSONL 日志。返回的 `ReviewSession` 含失败详情，可渲染为 Markdown。 | [审阅编排](../../src/quantos/workspace/engine.py)、[风险检查](../../src/quantos/risk/engine.py)、[决策合成](../../src/quantos/decision/engine.py)和[简报渲染](../../src/quantos/workspace/render.py)各自负责一段。 |
+| 人工假设 → 到期资格 | `HypothesisSpec` 冻结机制、基准、反证和引用；`ForecastRegistration` 校验概率与期限；`scoring_status` 核对 `OutcomeObservation` 所属预测、窗口和可用时间。 | [学习协议](../../src/quantos/learning.py)已有对象和校验。事务登记、真实结果关联及案例审阅按 P3–P5 验收。 |
 
-1. **Decision-first, not strategy-first.** A strategy is one evidence source among many.
-2. **Human authority.** The platform may rank, compare, warn and explain; the human owns the action.
-3. **Evidence provenance.** Every candidate must be traceable to timestamped evidence and assumptions.
-4. **Risk can veto.** Risk blockers are first-class outputs, not an afterthought.
-5. **Multiple markets.** Binance bStocks is the first vertical slice, not the platform boundary.
-6. **Upstream-first.** Reuse mature data, statistical, portfolio and execution libraries.
-7. **Point-in-time correctness.** Research and decision views must avoid future-data leakage.
-8. **Degrade gracefully.** Missing data reduces confidence or blocks a candidate; it should not invent certainty.
+### 一条记录由谁保存
 
-## Logical layers
+| 要复查的问题 | 权威输入或记录 | 可重建内容与限制 |
+| --- | --- | --- |
+| 当时读到哪段文字？ | 规范来源 URI、获准正文原始字节、版本哈希、段落定位与可用时刻。 | 摘要和未来的时序图谱都要能回到该版本；修订追加版本，转载保留共同来源。 |
+| 当时看见哪一档行情？ | 原始采样文件、对应的盘口与参考价 Parquet、来源登记及 UTC `as_of`。复现包应固定两份文件的哈希和当次目录映射。 | 再导入会更新同一来源 ID 当前指向的文件。`as_of` 在选定文件内过滤行，仅保存截止时刻无法找回上次使用的数据版本。 |
+| 当时系统向人展示了什么？ | [DecisionJournal](../../src/quantos/decision/journal.py)追加保存 `DecisionSnapshot`，包括证据、风险和候选。会话另含提供方失败详情。 | Markdown 从完整会话生成；只读快照日志可复查候选和风险。启发式优先级用于安排审阅；预测概率单独登记。 |
+| 当时承诺了什么，到期结果是什么？ | **P3 设计**：一个事务登记入口，以 `forecast_id` 标识预测并固定假设版本、输入版本、基准、目标事件与 UTC 期限。**P5 设计**：以预测 ID、同一窗口和标签版本关联真实结果。 | 同一请求重试返回原登记；同一 ID 的不同内容报冲突。更正或撤回追加关联记录。案例与概率评分从登记和成熟标签生成，保留失败和缺失。 |
 
-### L0 — Source connectors
+## 用一个真实截止点检验设计
 
-Purpose: acquire raw public/account data without embedding strategy logic.
+在 `2026-11-30T06:46:08.775Z`，研究者能读到已归档的 10 月 28 日 FOMC 声明，以及 11 月 30 日 SPYBUSDT 的盘口 `734.89 / 734.92` 和参考价 `735.04`。前者于 `02:46:00.268472Z` 可用，后者采样于 `06:46:08.774783Z`，均为 11 月 30 日 UTC。这足以回答“此刻可见哪些资料”；研究声明公布时的市场反应仍缺 10 月 28 日行情。[来源版本与样本](p1-fomc-provenance.md) · [所有者确认的口径](https://github.com/lse872317312010/QuantOs/issues/23#issuecomment-7301677227)
 
-Examples:
-- Binance Spot/bStocks market data
-- future exchanges or brokers
-- reference-price feeds
-- economic/event/news feeds
-- user portfolio/account state
+同一个截止点在各层有不同的作用：
 
-Policy: official SDKs and mature connectors first.
+- **读来源。** 声明按发布、首次接收、归档三者最晚时刻可用。盘口使用本地接收时刻，参考价使用来源有效时刻；配对记录还须满足共同可用时刻。查询同时限制事件和可用时刻。精确采样时钟与毫秒时钟冲突的行无法进入该时点快照。[行情时间语义](analytical-data-plane.md)
+- **作判断。** 必需证据缺失或配置的风险检查失败时，相应标的进入阻断状态；可选提供方失败时，其余有效证据仍可展示，简报保留失败原因。阅读 FOMC 的上下文不会自动产生 SPYBUSDT 的方向预测。[人工审阅行为](analyst-workspace.md)
+- **验结果。** 到期前为 `PENDING_HORIZON`；到期后缺标签为 `PENDING_OUTCOME`；已有标签但当时尚不可用为 `PENDING_AVAILABILITY`。只有匹配预测与窗口的可用标签才进入 `READY`。这是评分资格，数值评分及与基准的比较属于后续案例流程。[学习协议](continuous-learning.md)
 
-### L1 — Canonical data and storage
+## 采集、历史验证与前向观察
 
-Purpose: normalize heterogeneous feeds into stable, timestamped schemas.
+| 工作 | 何时运行 | 可以得出什么 |
+| --- | --- | --- |
+| 公开行情采集与质量检查 | 在获准采集窗口内更新样本。核对两路接收年龄、参考价源时间、可选盘口更新 ID 及独立的 SDK 连接日志。 | 报价持平、一路陈旧、文件停止增长和连接关闭是不同的观测。连接原因要看该次会话日志。恢复时保留已有行与时间缺口；原文件不可得时标记覆盖未知。[采集与生命周期](../../src/bstocks_alpha/streaming.py) |
+| 历史探索与滚动样本外验证 | 假设或数据版本发生实质变化时，固定输入、规则和成本；按实际标签结束点切分训练与验证，保留失败实验。 | 现有 [bStocks 研究](../../src/bstocks_alpha/research.py)与[滚动验证](../../src/bstocks_alpha/walkforward.py)产生研究证据。反复用于调参的窗口归入研发数据。 |
+| 新预测与到期复盘 | 人工审阅、事前登记后等待真实窗口结束，再等待标签可用。 | 单个成熟案例验证流程能否走通。覆盖率、相对简单基准的概率校准和成本后投资表现各需相应样本与检验。 |
 
-Core concepts:
-- instrument identity
-- venue
-- quotes/trades/order book
-- reference price
-- session/calendar
-- event timestamps and receive timestamps
-- portfolio positions
-- source provenance
+单次快照按各来源最新事件时间评估新鲜度。判断整段覆盖还需检查原始采样间隔与缺口。相邻采样可能复用同一盘口更新 ID；导入时生成的 `capture_sequence` 表示 CSV 行序，不能据此证明交易所消息完整。
 
-Preferred storage:
-- Parquet for immutable research datasets
-- DuckDB for local analytical queries
-- later: a time-series/OLAP store only when scale requires it
+## 实施顺序与验收
 
-### L2 — Market state and feature services
+沿用模块化单体、已有 CLI 和本地分析存储。数据查询用 DuckDB，分组和统计复用 Polars、SciPy 等上游。人工审阅沿用 Markdown，通用数据浏览优先用现有工具。Graphiti、LangGraph、MLflow 及 RD-Agent/Qlib 按具体缺口评估；数据或状态的所有权不随上游工具迁移。[上游矩阵](../../UPSTREAMS.md) · [已采纳的产品边界](../decisions/0002-human-in-the-loop-platform.md)
 
-Purpose: turn normalized data into reusable state, not final decisions.
+| 顺序 | 下一个可验收的交付 | 验收时查看 |
+| --- | --- | --- |
+| P1 来源与证据 | 对获准正文和配对行情复查同一截止点，核对来源许可、费用和现场连接健康。24 小时采集按原试跑范围单独结算。 | 原文定位、两份行情输入、故障前后接收记录与连接日志；现场缺证时保留原因未知。 |
+| P2 时序检索 | 从权威记录重建一次按时点检索，返回支持材料、反证及各自原文定位。 | 晚到事实和修订在边界前后正确可见，共同来源保留归属。 |
+| P3 事前登记 | 用一张经人工审阅的真实假设卡提交预测，建立唯一的耐久记录。 | 并发重试、相同 ID 内容冲突和进程中断后的恢复；原版本、期限及撤回链可查。 |
+| P4–P5 验证与案例 | 冻结一个历史实验与简单基准，再按事前协议完成首个真实前向案例。 | 独立的探索、样本外、前向记录；成熟标签、缺失覆盖、预测原件及人工复盘。 |
+| P6 受控扩展 | 根据上述闭环的瓶颈选择下一项来源、工作台或隔离研究任务。 | 真实运行成本、停止与恢复记录、人工负担，以及扩展的具体收益。 |
 
-Examples:
-- basis / spread / depth
-- volatility and liquidity
-- momentum / reversal
-- cross-asset relationships
-- reference-price freshness
-- session state
-- anomaly flags
-
-### L3 — Research and model evidence
-
-Purpose: test whether a signal or model is useful and quantify uncertainty.
-
-Current bStocks work already implements:
-- executable forward outcomes
-- cost sensitivity
-- chronological OOS
-- date-cluster bootstrap
-- FDR / threshold stability
-- walk-forward validation
-- promotion gates
-
-These outputs become one evidence provider to the decision layer.
-
-### L4 — Regime, risk and portfolio context
-
-Purpose: answer whether an otherwise attractive idea is appropriate **now** and **for this user**.
-
-Subdomains:
-- market regime
-- instrument liquidity
-- exposure / concentration
-- correlation / crowding
-- event risk
-- model/data quality risk
-- scenario and stress analysis
-
-Risk produces both scores and hard blockers.
-
-### L5 — Decision synthesis
-
-Purpose: combine independent evidence into candidates for human review.
-
-Canonical output:
-- instrument
-- stance: favor long / favor short / neutral / avoid / watch
-- state: observe / investigate / candidate / blocked
-- thesis
-- horizon
-- confidence
-- evidence bundle with provenance
-- risk assessment
-- alternatives / invalidation conditions
-- timestamp
-
-This layer must not contain order submission.
-
-### L6 — Decision workspace / presentation
-
-Purpose: make the system useful to a human.
-
-Views should include:
-- market overview
-- watchlist and ranked opportunities
-- candidate detail / evidence tree
-- risk dashboard
-- strategy research notebook/results
-- scenario comparison
-- alerts and anomalies
-- portfolio context
-- decision journal and historical snapshots
-
-Initial UI may be CLI/reports; web UI comes after contracts stabilize.
-
-### L7 — Optional action adapters
-
-Purpose: export a human-approved decision to downstream workflows.
-
-Examples:
-- create an order ticket draft
-- send an alert
-- open a broker page
-- paper/shadow execution
-- later, guarded execution
-
-This layer is deliberately outside the core decision loop.
-
-## Deployment shape
-
-Start as a modular monolith:
-
-    quantos core contracts
-    + market adapters
-    + research services
-    + risk/context services
-    + decision synthesis
-    + local analytical store
-    + API/CLI/UI
-
-Split into services only when operational scale or isolation requirements justify it.
-
-## Current vertical slice
-
-The existing `bstocks_alpha` package is retained as the first domain implementation:
-
-    Binance bStocks source
-      -> reference basis features
-      -> statistical research evidence
-      -> promotion status
-
-Next work should expose those outputs through the generic QuantOs evidence/candidate contracts,
-rather than extending the bStocks package toward a complete trading engine.
+P0 已验收。其余门槛的状态以[路线图](../../ROADMAP.md)为准。该设计中的研究、事前登记和人工审阅均无需资金账户。
