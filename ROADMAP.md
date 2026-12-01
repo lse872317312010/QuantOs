@@ -59,6 +59,10 @@ P0–P6 是验收门槛而不是工期承诺。P0 已验收（2026-11-30）；P1
 - [#52](https://github.com/lse872317312010/QuantOs/pull/52) 已归档真实 FOMC 正文：完整页面 SHA-256 `59c21dc7b8ee70bfdd9ef9de8a15b540fa7401bfd9a4379758f9926f3dc7ca1b`，正文版本 `c1a58ed9cf669a729807068c3d0eb8c903a6886d25f78aa7c6a00534a2b2552b`（1,182 bytes）；`published_at` 2026-10-28T18:00:00Z、`first_seen_at` 2026-11-30T02:36:09.263470Z、`recorded_at`/`available_at` 2026-11-30T02:46:00.268472Z；第 1/2/5 段分别核对 10–2 投票、3.75%–4.00% 目标区间和反对票。空白排版段改为跳过且不编号，并新增回归；主线 CI [46343664106](https://github.com/lse872317312010/QuantOs/actions/runs/46343664106) 为 `246 passed`，Codex 审查无发现。同期行情仍缺失，P1 未验收。
 - [#55](https://github.com/lse872317312010/QuantOs/pull/55) 修复 SDK 14.0.0 bookTicker 模型列表转换（Closes [#54](https://github.com/lse872317312010/QuantOs/issues/54)）；PR CI [46368180577](https://github.com/lse872317312010/QuantOs/actions/runs/46368180577) 为 `250 passed`。随后通过所有者 Clash 出口、公开只读采集 SPYBUSDT 当前配对样本：`observed_at` 2026-11-30T06:46:08.774783Z，bid/ask `734.89`/`734.92`，reference `735.04`，lag 1300 ms；book/reference 质量均 HEALTHY。样本 CSV SHA-256 `d1544d946fe1c173daa72be4017b6e816cb914c8b24da1d5c22fe31aa142ca58`，注册于 `data/p1-fomc/bstocks_live.duckdb`；在 `as_of` 2026-11-30T06:46:08.775Z 与 FOMC 版本 `c1a58...` 可联读。该样本不是 FOMC 当日行情，P1 未验收，验收范围待所有者确认。
 
+#### 2026-12-01 P1 对应行情口径
+
+[所有者确认](https://github.com/lse872317312010/QuantOs/issues/23#issuecomment-7301677227)以共同可用截止点验收对应行情。在 `2026-11-30T06:46:08.775Z`，10 月 28 日 FOMC 归档与 11 月 30 日 SPYBUSDT 配对行情均可检索。该样例支持来源联读；10 月 28 日行情仍缺失。详见[原文、行情与验证边界](docs/architecture/p1-fomc-provenance.md)。
+
 #### 2026-11-30 Windows 审计修复
 
 - [#47 修复 Windows 审计误判](https://github.com/lse872317312010/QuantOs/pull/47) 修复了 `quote_audit` 在 Windows 上把未变化文件误判为 `changed_during_read`：Windows 版本比较略去 `st_ctime_ns`，保留 `st_dev`、`st_ino`、`st_size`、`st_mtime_ns` 与真实替换/原地修改检测；POSIX 继续比较 `ctime`。新增路径/句柄 ctime 差异、真实替换和原地修改的确定性回归。Windows 专项两轮各 12 passed，全套 235 passed，Ruff 通过；Ubuntu CI [46328960421](https://github.com/lse872317312010/QuantOs/actions/runs/46328960421) 为 235 passed；Codex 审查无发现。合并提交 [`92b6523`](https://github.com/lse872317312010/QuantOs/commit/92b6523cdd0e1e8e17e84f167afd65ba9d4b1f4c)，[Issue #46](https://github.com/lse872317312010/QuantOs/issues/46) 已关闭。
@@ -164,7 +168,7 @@ P0–P6 是验收门槛而不是工期承诺。P0 已验收（2026-11-30）；P1
 
 ### P1 — 来源与证据记忆
 
-2026-11-30 所有者批准按 [Issue #23](https://github.com/lse872317312010/QuantOs/issues/23) 的边界，以 Federal Reserve 官方 FOMC 声明正文作为首期只读来源。最小来源/证据适配已由 [#50](https://github.com/lse872317312010/QuantOs/pull/50) 合入，真实正文已由 [#52](https://github.com/lse872317312010/QuantOs/pull/52) 归档（版本 `c1a58ed9cf669a729807068c3d0eb8c903a6886d25f78aa7c6a00534a2b2552b`，接收 2026-11-30T02:36:09.263470Z）；2026-11-30 通过现有采集器取得当前 SPYBUSDT 配对样本（非 FOMC 当日），FOMC 当日行情仍缺失，P1 未验收，验收范围待所有者确认。
+2026-11-30 所有者批准按 [Issue #23](https://github.com/lse872317312010/QuantOs/issues/23) 的边界，以 Federal Reserve 官方 FOMC 声明正文作为首期只读来源。最小来源/证据适配已由 [#50](https://github.com/lse872317312010/QuantOs/pull/50) 合入，真实正文已由 [#52](https://github.com/lse872317312010/QuantOs/pull/52) 归档（版本 `c1a58ed9cf669a729807068c3d0eb8c903a6886d25f78aa7c6a00534a2b2552b`，接收 2026-11-30T02:36:09.263470Z）；2026-11-30 通过现有采集器取得当前 SPYBUSDT 配对样本（非 FOMC 当日），对应行情的同一 as-of 口径已经[所有者确认](https://github.com/lse872317312010/QuantOs/issues/23#issuecomment-7301677227)。事件日行情仍缺失。P1 整体待核验连接健康证据。
 
 - [ ] 选择一类实际获准文档来源和已有行情，记录访问、保存、外部处理许可及费用；不要求真实账户。2026-11-30 已批准 FOMC 官方声明；行情关联与费用记录待完成。
 - [ ] 复用 data/evidence 与 Parquet/DuckDB，区分原文及版本、内容定位、稳定 evidence ID、来源家族、发布/接收/记录/可用时刻和提取版本；引用可返回原文位置。
@@ -242,7 +246,7 @@ P0–P6 是验收门槛而不是工期承诺。P0 已验收（2026-11-30）；P1
 | 1 | 所有者审核并采纳宪法 | #17，C15 | 已合入主线并生效 |
 | 2 | 修复预测登记的 UTC/DST 时序并采用交易日收盘期限 | #16、#28 的合并提交和主线 CI | 两项均已合并，见[主线记录](#p0-mainline) |
 | 3 | 审计既有研究、风险与快照 | [行情主线记录](#p0-mainline)、[研究与风险主线记录](#p0-closeout) | 工程修复已全部合入；P0 验收时主线 235 项，当前 250 项（含 #44、#47、#50、#52、#55）。单独复验时序与故障 14 项通过。所有者确认仓库外无旧产物（2026-11-30），P0 已验收。 |
-| 4 | 接入首个获准资料并建立来源版本记录 | P0；P1；[Issue #23](https://github.com/lse872317312010/QuantOs/issues/23) | FOMC 来源已获批准（2026-11-30）；#50/#52 已合入真实正文归档；#55 修复采集器并取得当前配对样本；FOMC 当日行情缺失，验收范围待所有者确认。 |
+| 4 | 接入首个获准资料并建立来源版本记录 | P0；P1；[Issue #23](https://github.com/lse872317312010/QuantOs/issues/23) | FOMC 来源已获批准（2026-11-30）；#50/#52 已合入真实正文归档；#55 修复采集器并取得当前配对样本；所有者已确认同一 as-of 行情口径，连接健康证据待核验。 |
 | 5 | 知识检索、假设登记及持久化 | P1→P2→P3 | 未验收 |
 | 6 | 可复现实验及真实预测到期复盘 | P4→P5 | 未验收 |
 | 7 | 低负担运行与多市场/界面扩展 | P6；明确授权 | 未验收 |
