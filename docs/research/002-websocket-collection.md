@@ -35,7 +35,15 @@ Streaming observations add:
 - book_update_id: Binance bookTicker update ID when present;
 - reference_lag_ms: sample time minus Binance engine timestamp at which the reference was valid.
 
-These fields make stale observations measurable during later research.
+The streaming collector tracks ordering separately for each symbol and feed. After observing a
+book update ID, it accepts only strictly larger IDs (gaps are allowed). An unnumbered book can
+be used until the first numbered update. For reference prices, the validity timestamp must
+advance and must not be ahead of local receipt. A receipt clock that moves backwards cannot
+replace the last accepted message on that feed. Repeated or older keys, including conflicting
+prices at the same key, preserve the last accepted quote and its original receipt time. A newer
+key refreshes the feed even when the price stays flat. Accurate receiver time matters: reference
+updates ahead of the receiver are discarded until clocks agree. These rules apply within one
+collector run. Existing sampled files retain their recorded values.
 
 ## Run
 

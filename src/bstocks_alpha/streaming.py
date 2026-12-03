@@ -61,11 +61,22 @@ class LiveBasisState:
         if symbol is None or bid is None or ask is None:
             return
 
-        self._books[str(symbol).upper()] = _BookState(
+        key = str(symbol).upper()
+        received = self._now_ms() if received_timestamp_ms is None else received_timestamp_ms
+        update_id = getattr(data, "u", None)
+        previous = self._books.get(key)
+        if previous is not None:
+            if received < previous.received_timestamp_ms:
+                return
+            if previous.update_id is not None and (
+                update_id is None or update_id <= previous.update_id
+            ):
+                return
+        self._books[key] = _BookState(
             bid=float(bid),
             ask=float(ask),
-            update_id=getattr(data, "u", None),
-            received_timestamp_ms=received_timestamp_ms or self._now_ms(),
+            update_id=update_id,
+            received_timestamp_ms=received,
         )
 
     def on_reference(self, data: Any, received_timestamp_ms: int | None = None) -> None:
@@ -75,10 +86,20 @@ class LiveBasisState:
         if symbol is None or price is None or valid_timestamp_ms is None:
             return
 
-        self._references[str(symbol).upper()] = _ReferenceState(
+        key = str(symbol).upper()
+        received = self._now_ms() if received_timestamp_ms is None else received_timestamp_ms
+        valid_at = int(valid_timestamp_ms)
+        previous = self._references.get(key)
+        if valid_at > received:
+            return
+        if previous is not None and (
+            valid_at <= previous.valid_timestamp_ms or received < previous.received_timestamp_ms
+        ):
+            return
+        self._references[key] = _ReferenceState(
             price=float(price),
-            valid_timestamp_ms=int(valid_timestamp_ms),
-            received_timestamp_ms=received_timestamp_ms or self._now_ms(),
+            valid_timestamp_ms=valid_at,
+            received_timestamp_ms=received,
         )
 
     def observations(

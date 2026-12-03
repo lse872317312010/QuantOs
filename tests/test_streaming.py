@@ -197,3 +197,81 @@ def test_explicit_sdk_proxy_configuration(monkeypatch, origin, expected):
             _ws_proxy_from_env()
     else:
         assert _ws_proxy_from_env() == expected
+
+
+def test_replayed_messages_cannot_replace_or_refresh_live_quotes(tmp_path):
+    from bstocks_alpha.data_plane import BOOK_SOURCE_ID, REFERENCE_SOURCE_ID, register_basis_csv
+    from bstocks_alpha.dataset import append_snapshot_csv
+    from quantos.data import AnalyticalCatalog, SnapshotBuilder, SnapshotSourceQuery
+
+    source = tmp_path / "ordered.csv"
+    state = LiveBasisState()
+    product = instrument()
+
+    def book(seq, bid, received):
+        state.on_book(SimpleNamespace(s=product.symbol, b=bid, a=bid + 1, u=seq), received)
+
+    def ref(stamp, price, received):
+        state.on_reference(SimpleNamespace(s=product.symbol, r=price, t=stamp), received)
+
+    def sample(millis):
+        row, = state.observations([product], observed=datetime.fromtimestamp(millis / 1000, UTC))
+        assert append_snapshot_csv([row], source) == 1
+        return (row.bid, row.book_update_id, row.reference_price, row.reference_timestamp_ms,
+                row.book_age_ms, row.reference_receive_age_ms)
+
+    book(42, 99, 1000)
+    ref(950, 101, 1000)
+    assert sample(1000) == (99, 42, 101, 950, 0, 0)
+    # Older and conflicting repeated keys arrive long after the original quote.
+    book(41, 90, 6000)
+    ref(900, 92, 6000)
+    book(42, 91, 6900)
+    ref(950, 93, 6900)
+    book(47, 95, 999)
+    ref(970, 94, 999)
+    assert sample(7000) == (99, 42, 101, 950, 6000, 6000)
+    # A newer key with unchanged prices is genuinely new evidence. IDs may skip.
+    book(48, 99, 8000)
+    assert sample(8000) == (99, 48, 101, 950, 0, 7000)
+    ref(8100, 101, 8200)
+    assert sample(8200) == (99, 48, 101, 8100, 200, 0)
+
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    register_basis_csv(catalog, source, output_dir=tmp_path / "parquet")
+    builder = SnapshotBuilder(catalog)
+    queries = (
+        SnapshotSourceQuery(BOOK_SOURCE_ID, "ts_event", "instrument_id", ("bid", "book_update_id")),
+        SnapshotSourceQuery(REFERENCE_SOURCE_ID, "ts_event", "instrument_id", ("reference_price",)),
+    )
+    for millis, seq, expected in (
+        (1000, 42, ("HEALTHY", "HEALTHY")),
+        (7000, 42, ("STALE", "STALE")),
+        (8000, 48, ("HEALTHY", "STALE")),
+        (8200, 48, ("HEALTHY", "HEALTHY")),
+    ):
+        snapshot = builder.build("SPYBUSDT.BINANCE", as_of=datetime.fromtimestamp(millis / 1000, UTC),
+                                 sources=queries)
+        assert snapshot.values == {"bid": 99, "book_update_id": seq, "reference_price": 101}
+        assert tuple(q.state.value for q in snapshot.quality) == expected
+
+
+def test_book_without_id_cannot_erase_known_order_and_symbols_are_independent():
+    state = LiveBasisState()
+    for symbol, seq in (("SPYBUSDT", None), ("SPYBUSDT", 42), ("SPYBUSDT", None),
+                        ("ABCBUSDT", None)):
+        state.on_book(SimpleNamespace(s=symbol, b=99, a=100, u=seq), 1000)
+        state.on_reference(SimpleNamespace(s=symbol, r=101, t=1000), 1000)
+    rows = state.observations([instrument(), instrument("ABCBUSDT")],
+                              observed=datetime.fromtimestamp(1, UTC))
+    assert [(row.symbol, row.book_update_id) for row in rows] == [("SPYBUSDT", 42), ("ABCBUSDT", None)]
+
+
+def test_future_reference_cannot_lock_out_a_valid_followup():
+    state = LiveBasisState()
+    state.on_book(SimpleNamespace(s="SPYBUSDT", b=99, a=100, u=1), 0)
+    state.on_reference(SimpleNamespace(s="SPYBUSDT", r=80, t=100_000), 900)
+    assert state.observations([instrument()], observed=datetime.fromtimestamp(1, UTC)) == []
+    state.on_reference(SimpleNamespace(s="SPYBUSDT", r=101, t=950), 1000)
+    row, = state.observations([instrument()], observed=datetime.fromtimestamp(1, UTC))
+    assert (row.reference_price, row.book_age_ms) == (101, 1000)
