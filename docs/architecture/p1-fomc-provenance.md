@@ -62,6 +62,26 @@
 - 采集器将 SDK 的连接事件写入标准输出，每条带 UTC 观察时间和连接 ID。可观察打开、心跳、重连、错误和关闭；本地主动清理前另记 `cleanup_requested`。SDK 报告终止关闭时停止写入，新鲜度仍由两路行情各自的接收时间计算。SDK 缺少回调接口时记录 `callbacks_unavailable`。
 - 回环 WebSocket 集成测试使用真实 SDK 完成握手、两路订阅和心跳，分别验证对端关闭和本地主动清理时的事件顺序。交易所现场的传输证据须来自实际启用此版本后的日志。
 
+## 2026-12-03 SPYBUSDT 现场核验
+
+使用官方 SDK 读取 SPYBUSDT 盘口与外部参考价。启动参数为 `--symbols SPYBUSDT --duration-seconds 65 --sample-seconds 2 --discovery-timeout-ms 12000 --use-wss-proxy`。本次使用环境已有的 WSS 网关，未使用账户密钥。直连尝试在域名解析阶段失败，日志记录了连接请求、失败和本地清理。
+
+| UTC 时间 | 现场记录 |
+| --- | --- |
+| 05:24:56.739653 | SDK 报告打开连接 |
+| 05:25:05.479999、05:25:25.515174、05:25:45.450535 | 同一连接的三次 ping |
+| 05:25:00.344470 至 05:26:04.483533 | 两路订阅产生 33 条配对快照。盘口接收年龄最高 15,617 ms，参考价接收年龄最高 738 ms |
+| 05:26:04.484511 至 05:26:04.484945 | 采集器发起清理，SDK 随后报告关闭 |
+
+把 CSV 注册到现有 Parquet/DuckDB，按 33 个采样截止点重建快照，盘口买卖价及参考价逐条与 CSV 一致。首样本前 1 微秒，两路均不可见。最后一条现场样本中盘口已陈旧、参考价仍健康。固定数据集，把截止点推进 30 秒，两路均陈旧。后一个截止点是回放假设。交易所主动断线和重连均未在本次时段内出现。11 月 30 日获准的 FOMC 同一截止点口径沿用原记录。
+
+私有研究台提供 `p1-spybusdt-20261203.zip`，内含 CSV、连接日志和 35 个回放截止点。原件 SHA-256 如下。
+
+| 文件 | SHA-256 |
+| --- | --- |
+| observed.csv | `120763cc91652cd6a4dcd229a6dc901be998cd2119f7bd1ac1abf0dca9ff41f8` |
+| observed.log | `55ddefaef7e14c1e57f939a72820f7736bdf73ff26bdb8cd63870710c7e4df34` |
+
 ## 本地接口
 
 `FomcArchive.record` 接受人工核对过的 UTF-8 正文片段，按原始字节计算 SHA-256 并保存。输入应为直接从响应截取的完整连续 HTML 段落，保留原始字节、实体和换行。提取时只给规范化后含内容的段落编号。只含空白段落的片段无法入库。操作人在完整接收时捕获真实 UTC `first_seen_at`，归档在写入时取得 `recorded_at`。正文片段 SHA-256 是版本 ID。规范 URI 与版本 ID 共同定位 DuckDB 表 `quantos_fomc_statements` 中的原始 BLOB。文件位于仓库忽略的 `data/` 目录，原文和版本元数据同一事务写入。行情继续由现有 Parquet 目录和 `AnalyticalCatalog.query_as_of` 读取。
@@ -106,3 +126,15 @@ assert reopened.as_of(uri, revised.available_at).paragraph(2) == "Synthetic valu
 print(json.dumps(meta, indent=2))
 print(json.dumps({"version_id": revised.version_id, "supersedes": revised.supersedes_version_id}))
 ```
+
+## 2026-12-03 官方正文独立复验
+
+北京时间 13:39，再次通过公开只读 HTTPS GET 取得同一官方页面，HTTP 200，共 81,941 字节，整页 SHA-256 为 `d49440253c7cd3979c5f6d9e4fc5f1d8569d26469bc3dc2652a3b12266ca00a9`。相较 11 月 30 日的记录，整页字节发生变化，区间 `[71540:72722]` 内的 1,182 字节仍与归档版本完全匹配。
+
+在装有项目研究依赖的环境中运行以下命令。输入可以是保存的官方页面，也可以是在私有研究台下载的已核验正文。程序按归档哈希定位原始字节，在临时 DuckDB 中用本次实际时刻重建证据，输出第 1、2、5 段的原文与证据 ID。第 2 段与历史登记 ID 一致。此复验保留 11 月 30 日的历史时钟与共同截止点记录。
+
+```bash
+python tools/verify_p1_fomc.py statement.html
+```
+
+本次分别验证了实际页面、单独的正文和向页首添加模板内容的页面。将利率区间的一个字符改写后，程序返回非零并报告版本不匹配。研究台按相同正文哈希核对下载的原件，并提供段落选择与原站链接供人工抽查。

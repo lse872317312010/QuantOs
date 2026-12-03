@@ -35,11 +35,30 @@ Streaming observations add:
 - book_update_id: Binance bookTicker update ID when present;
 - reference_lag_ms: sample time minus Binance engine timestamp at which the reference was valid.
 
-These fields make stale observations measurable during later research.
+The streaming collector tracks ordering separately for each symbol and feed. After observing a
+book update ID, it accepts only strictly larger IDs (gaps are allowed). An unnumbered book can
+be used until the first numbered update. For reference prices, the validity timestamp must
+advance and must not be ahead of local receipt. A receipt clock that moves backwards cannot
+replace the last accepted message on that feed. Repeated or older keys, including conflicting
+prices at the same key, preserve the last accepted quote and its original receipt time. A newer
+key refreshes the feed even when the price stays flat. Accurate receiver time matters: reference
+updates ahead of the receiver are discarded until clocks agree. These rules apply within one
+collector run. Existing sampled files retain their recorded values.
 
 ## Run
 
     bstocks-stream --symbols SPYBUSDT,NVDABUSDT --duration-seconds 600
+
+For one requested symbol, discovery queries its exchange metadata and verifies its external
+reference calculation. For multiple symbols it filters the trading list before querying the
+requested calculations. To allow a slower REST response, pass `--discovery-timeout-ms 12000`.
+The value applies to each discovery request; the sampling duration starts after subscription.
+
+With an existing HTTP(S) gateway configured in `WSS_PROXY`, add `--use-wss-proxy` to pass
+that origin to the official SDK. This option supports origins without user information.
+Capture stdout with the CSV. `discovery_started` and `discovery_failed` describe metadata
+lookup, `connect_requested` precedes the handshake, and `open` is the SDK's observation
+of a connection. Use `cleanup_requested` to identify a local shutdown before `close`.
 
 Default output:
 
