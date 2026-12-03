@@ -126,3 +126,15 @@ assert reopened.as_of(uri, revised.available_at).paragraph(2) == "Synthetic valu
 print(json.dumps(meta, indent=2))
 print(json.dumps({"version_id": revised.version_id, "supersedes": revised.supersedes_version_id}))
 ```
+
+## 2026-12-03 官方正文独立复验
+
+北京时间 13:39，再次通过公开只读 HTTPS GET 取得同一官方页面，HTTP 200，共 81,941 字节，整页 SHA-256 为 `d49440253c7cd3979c5f6d9e4fc5f1d8569d26469bc3dc2652a3b12266ca00a9`。相较 11 月 30 日的记录，整页字节发生变化，区间 `[71540:72722]` 内的 1,182 字节仍与归档版本完全匹配。
+
+在装有项目研究依赖的环境中运行以下命令。输入可以是保存的官方页面，也可以是在私有研究台下载的已核验正文。程序按归档哈希定位原始字节，在临时 DuckDB 中用本次实际时刻重建证据，输出第 1、2、5 段的原文与证据 ID。第 2 段与历史登记 ID 一致。此复验保留 11 月 30 日的历史时钟与共同截止点记录。
+
+```bash
+python tools/verify_p1_fomc.py statement.html
+```
+
+本次分别验证了实际页面、单独的正文和向页首添加模板内容的页面。将利率区间的一个字符改写后，程序返回非零并报告版本不匹配。研究台按相同正文哈希核对下载的原件，并提供段落选择与原站链接供人工抽查。
