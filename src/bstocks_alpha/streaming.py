@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
 from typing import Any
+from urllib.parse import urlsplit
 
 from binance_sdk_spot.spot import (
     SPOT_WS_STREAMS_PROD_URL,
@@ -17,6 +18,7 @@ from binance_sdk_spot.spot import (
     Spot,
 )
 
+from .binance_market import public_spot_client
 from .dataset import append_snapshot_csv
 from .scanner import summarize
 from .snapshot import BasisObservation, _observation
@@ -143,25 +145,54 @@ def _transport_event(event: str, connection_id: str, *_payload: Any) -> None:
     )
 
 
+def _ws_proxy_from_env() -> dict[str, str | int]:
+    """Read an explicitly selected HTTP(S) gateway for the official SDK."""
+    proxy = urlsplit(os.environ.get("WSS_PROXY", ""))
+    if (proxy.scheme not in {"http", "https"} or not proxy.hostname
+            or proxy.username is not None or proxy.password is not None
+            or proxy.path not in {"", "/"} or proxy.query or proxy.fragment):
+        raise ValueError("WSS_PROXY must be an HTTP(S) proxy origin without credentials")
+    host = proxy.hostname
+    return {
+        "protocol": proxy.scheme,
+        "host": f"[{host}]" if ":" in host else host,
+        "port": proxy.port or (443 if proxy.scheme == "https" else 80),
+    }
+
+
 async def collect_stream(
     *,
     csv_path: str,
     quote_asset: str = "USDT",
     symbols: set[str] | None = None,
     duration_seconds: float = 300.0,
+    discovery_timeout_ms: int | None = None,
+    use_wss_proxy: bool = False,
     sample_seconds: float = 1.0,
     subscription_delay_seconds: float = DEFAULT_SUBSCRIPTION_DELAY_SECONDS,
 ) -> None:
     """Collect synchronized bStocks book/reference snapshots from official Binance streams."""
+    if discovery_timeout_ms is not None and discovery_timeout_ms <= 0:
+        raise ValueError("discovery_timeout_ms must be positive")
     if sample_seconds <= 0:
         raise ValueError("sample_seconds must be positive")
     if subscription_delay_seconds < 0.25:
         raise ValueError("subscription_delay_seconds must be >= 0.25 to respect stream controls")
 
-    instruments = _select_instruments(
-        discover_bstocks(quote_asset=quote_asset),
-        {symbol.upper() for symbol in symbols} if symbols else None,
-    )
+    ws_proxy = _ws_proxy_from_env() if use_wss_proxy else None
+    requested = {symbol.upper() for symbol in symbols} if symbols else None
+    print(f"discovery_started observed_at_utc={datetime.now(UTC).isoformat()}", flush=True)
+    try:
+        instruments = discover_bstocks(
+            client=public_spot_client(timeout_ms=discovery_timeout_ms),
+            quote_asset=quote_asset,
+            symbols=requested,
+        )
+    except Exception as exc:
+        print(f"discovery_failed observed_at_utc={datetime.now(UTC).isoformat()} "
+              f"error_type={type(exc).__name__}", flush=True)
+        raise
+    instruments = _select_instruments(instruments, requested)
     stream_count = len(instruments) * 2
     if stream_count > MAX_STREAMS_PER_CONNECTION:
         raise ValueError(
@@ -170,7 +201,7 @@ async def collect_stream(
         )
 
     ws_config = ConfigurationWebSocketStreams(
-        stream_url=os.getenv("STREAM_URL", SPOT_WS_STREAMS_PROD_URL)
+        stream_url=os.getenv("STREAM_URL", SPOT_WS_STREAMS_PROD_URL), proxy=ws_proxy
     )
     client = Spot(config_ws_streams=ws_config)
     handles: list[Any] = []
@@ -182,7 +213,12 @@ async def collect_stream(
         streams.url_paths = [""]
     terminal_close = asyncio.Event()
     try:
-        connection = await streams.create_connection()
+        _transport_event("connect_requested", "-")
+        try:
+            connection = await streams.create_connection()
+        except Exception:
+            _transport_event("connect_failed", "-")
+            raise
         if connection is None:
             _transport_event("connect_failed", "-")
             raise ConnectionError("WebSocket connection could not be established")
@@ -243,6 +279,10 @@ def _parser() -> argparse.ArgumentParser:
         help="Optional comma-separated subset, e.g. SPYBUSDT,NVDABUSDT",
     )
     parser.add_argument("--duration-seconds", type=float, default=300.0)
+    parser.add_argument("--use-wss-proxy", action="store_true",
+                        help="Pass WSS_PROXY (HTTP(S) origin without credentials) to the SDK")
+    parser.add_argument("--discovery-timeout-ms", type=int,
+                        help="Per-request SDK REST timeout for instrument discovery (milliseconds)")
     parser.add_argument("--sample-seconds", type=float, default=1.0)
     parser.add_argument(
         "--subscription-delay-seconds",
@@ -266,6 +306,8 @@ def main() -> None:
             quote_asset=args.quote,
             symbols=symbols,
             duration_seconds=args.duration_seconds,
+            discovery_timeout_ms=args.discovery_timeout_ms,
+            use_wss_proxy=args.use_wss_proxy,
             sample_seconds=args.sample_seconds,
             subscription_delay_seconds=args.subscription_delay_seconds,
         )

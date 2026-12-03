@@ -11,9 +11,10 @@ from binance_common.configuration import ConfigurationRestAPI
 from binance_sdk_spot.spot import Spot
 
 
-def public_spot_client() -> Spot:
+def public_spot_client(*, timeout_ms: int | None = None) -> Spot:
     """Create an unauthenticated Binance Spot REST client for public market data."""
-    return Spot(config_rest_api=ConfigurationRestAPI())
+    config = ConfigurationRestAPI() if timeout_ms is None else ConfigurationRestAPI(timeout=timeout_ms)
+    return Spot(config_rest_api=config)
 
 
 def _to_builtin(payload: Any) -> Any:

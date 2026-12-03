@@ -41,6 +41,17 @@ These fields make stale observations measurable during later research.
 
     bstocks-stream --symbols SPYBUSDT,NVDABUSDT --duration-seconds 600
 
+For one requested symbol, discovery queries its exchange metadata and verifies its external
+reference calculation. For multiple symbols it filters the trading list before querying the
+requested calculations. To allow a slower REST response, pass `--discovery-timeout-ms 12000`.
+The value applies to each discovery request; the sampling duration starts after subscription.
+
+With an existing HTTP(S) gateway configured in `WSS_PROXY`, add `--use-wss-proxy` to pass
+that origin to the official SDK. This option supports origins without user information.
+Capture stdout with the CSV. `discovery_started` and `discovery_failed` describe metadata
+lookup, `connect_requested` precedes the handshake, and `open` is the SDK's observation
+of a connection. Use `cleanup_requested` to identify a local shutdown before `close`.
+
 Default output:
 
     data/stream_basis.csv

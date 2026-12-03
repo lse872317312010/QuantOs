@@ -135,10 +135,65 @@ def test_transport_evidence_from_local_websocket(tmp_path, monkeypatch, capsys, 
     events = [dict(part.split("=", 1) for part in line.split())
               for line in lines if line.startswith("ws_event=")]
     labels = [row["ws_event"] for row in events]
+    assert lines[0].startswith("discovery_started observed_at_utc=")
+    assert labels[0] == "connect_requested"
     assert labels.count("open") == labels.count("close") == 1
     assert labels.index("open") < labels.index("ping") < labels.index("close")
     assert (labels.index("close") < labels.index("cleanup_requested")) == peer_closes
-    assert len({row["connection_id"] for row in events if row["ws_event"] != "cleanup_requested"}) == 1
+    socket_ids = {row["connection_id"] for row in events if row["connection_id"] != "-"}
+    assert len(socket_ids) == 1
     assert all(datetime.fromisoformat(row["observed_at_utc"]).utcoffset().total_seconds() == 0
                for row in events)
     assert not any("private-test-payload" in line for line in lines)
+
+@pytest.mark.parametrize("failed_phase", ["discovery", "handshake"])
+def test_startup_failure_identifies_stage_without_publishing_quotes(tmp_path, monkeypatch,
+                                                                    capsys, failed_phase):
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+
+    from bstocks_alpha import streaming
+
+    failure = ConnectionError("private upstream detail")
+    rest = Mock()
+    discover = Mock(return_value=[instrument()])
+    streams = SimpleNamespace(create_connection=AsyncMock(), close_connection=AsyncMock())
+    if failed_phase == "discovery":
+        discover.side_effect = failure
+    else:
+        streams.create_connection.side_effect = failure
+    monkeypatch.setattr(streaming, "public_spot_client", rest)
+    monkeypatch.setattr(streaming, "discover_bstocks", discover)
+    monkeypatch.setattr(streaming, "Spot", lambda **_: SimpleNamespace(websocket_streams=streams))
+    output = tmp_path / "quotes.csv"
+    with pytest.raises(ConnectionError) as exc:
+        asyncio.run(streaming.collect_stream(csv_path=str(output), symbols={"spybusdt"},
+                                             discovery_timeout_ms=12000))
+    assert exc.value is failure
+    rest.assert_called_once_with(timeout_ms=12000)
+    discover.assert_called_once_with(client=rest.return_value, quote_asset="USDT",
+                                     symbols={"SPYBUSDT"})
+    lines = capsys.readouterr().out
+    assert ("discovery_failed " in lines) == (failed_phase == "discovery")
+    assert ("ws_event=connect_requested " in lines) == (failed_phase == "handshake")
+    assert ("ws_event=connect_failed " in lines) == (failed_phase == "handshake")
+    assert ("ws_event=cleanup_requested " in lines) == (failed_phase == "handshake")
+    assert "private upstream detail" not in lines
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(("origin", "expected"), [
+    ("http://127.0.0.1:7890", {"protocol": "http", "host": "127.0.0.1", "port": 7890}),
+    ("https://[::1]", {"protocol": "https", "host": "[::1]", "port": 443}),
+    ("http://user:secret@localhost", None),
+    ("", None),
+])
+def test_explicit_sdk_proxy_configuration(monkeypatch, origin, expected):
+    from bstocks_alpha.streaming import _ws_proxy_from_env
+
+    monkeypatch.setenv("WSS_PROXY", origin)
+    if expected is None:
+        with pytest.raises(ValueError, match="without credentials"):
+            _ws_proxy_from_env()
+    else:
+        assert _ws_proxy_from_env() == expected

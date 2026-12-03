@@ -46,16 +46,24 @@ def discover_bstocks(
     client: Spot | None = None,
     *,
     quote_asset: str = "USDT",
+    symbols: set[str] | None = None,
 ) -> list[BStockInstrument]:
     """Discover current Binance bStocks Spot pairs without a static allowlist."""
-    info = exchange_info(client=client, symbol_status="TRADING")
+    if symbols and len(symbols) == 1:
+        info = exchange_info(symbol=next(iter(symbols)), client=client)
+    else:
+        info = exchange_info(client=client, symbol_status="TRADING")
     instruments: list[BStockInstrument] = []
 
     for item in _candidate_symbols(info, quote_asset=quote_asset):
         symbol = str(item["symbol"])
+        if symbols and symbol not in symbols:
+            continue
         try:
             calculation = reference_price_calculation(symbol, client=client)
         except BinanceError:
+            if symbols:
+                raise
             continue
 
         if calculation.get("calculationType") != "EXTERNAL":
