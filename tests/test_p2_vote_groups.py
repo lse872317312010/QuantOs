@@ -116,3 +116,29 @@ def test_valid_first_paragraph_cannot_bypass_statement_limits(probe, tmp_path, e
     )
     with pytest.raises(ValueError, match="limit"):
         probe.inspect_vote(archive, version.canonical_uri, version.available_at, 1)
+
+
+@pytest.mark.parametrize(
+    ("separator", "names"),
+    [(",", ("Eva Brown",)), (";", ("Eva Brown", "Fred Young"))],
+)
+def test_this_action_with_no_change_clause(probe, separator, names):
+    first = FIRST + " at this meeting"
+    hold = "no change to the target range for the federal funds rate at this meeting"
+    second = f"{' and '.join(names)}, who preferred {hold}"
+    text = f"{SUPPORT}Voting against this action were {first}{separator} and {second}."
+    groups = probe.parse_groups(text)
+    assert [(g.voters, g.preference) for g in groups] == [
+        (("Dan Q. Green",), CUT + " at this meeting"),
+        (names, hold),
+    ]
+    assert [text[slice(*g.span)] for g in groups] == [first, second]
+    for invalid in (
+        text.replace("preferred no change", "preferred to change"),
+        text.replace("preferred no change", "did not prefer no change"),
+        text.replace("this action", "a previous action"),
+        text.replace("Eva Brown", "Dan Q. Green"),
+        text.replace("Eva Brown", "Ana Smith"),
+        text[:-1] + ", and another member dissented.",
+    ):
+        assert probe.parse_groups(invalid) == ()

@@ -12,8 +12,9 @@ from quantos.learning import EvidenceLink
 
 _TARGET = "the target range for the federal funds rate"
 _GROUP = (
-    rf"{_NAME}(?: and {_NAME})?, who preferred to "
-    rf"(?:maintain {_TARGET}|(?:lower|raise) {_TARGET} by (?:1/4|1/2) percentage point)"
+    rf"{_NAME}(?: and {_NAME})?, who preferred "
+    rf"(?:no change to {_TARGET}|to maintain {_TARGET}|"
+    rf"to (?:lower|raise) {_TARGET} by (?:1/4|1/2) percentage point)"
     r"(?: at this meeting)?"
 )
 _SUPPORTER = rf"{_NAME}(?:, (?:Chair|Vice Chair))?"
@@ -21,7 +22,7 @@ _SUPPORT = rf"{_SUPPORTER}(?:; {_SUPPORTER}){{0,10}}; and {_SUPPORTER}"
 # Only accept a complete paragraph. Never return a subset after a failed clause.
 _VOTE = re.compile(
     rf"(?:Voting for the monetary policy action were (?P<support>{_SUPPORT})\. )?"
-    rf"Voting against the monetary policy action were (?P<first>{_GROUP}); "
+    rf"Voting against (?:the monetary policy|this) action were (?P<first>{_GROUP})[,;] "
     rf"and (?P<second>{_GROUP})\."
 )
 
@@ -57,12 +58,12 @@ def parse_groups(text: str) -> tuple[VoteGroup, ...]:
         return ()
     groups = []
     for key in ("first", "second"):
-        names, preference = match[key].split(", who preferred to ")
+        names, preference = match[key].split(", who preferred ")
         voters = tuple(names.split(" and "))
         if len(set(voters)) != len(voters) or seen.intersection(voters):
             return ()
         seen.update(voters)
-        groups.append(VoteGroup(voters, preference, match.span(key)))
+        groups.append(VoteGroup(voters, preference.removeprefix("to "), match.span(key)))
     return tuple(groups)
 
 

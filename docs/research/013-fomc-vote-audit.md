@@ -34,3 +34,68 @@
 这些哈希只用于核查可见文字。折叠空白会丢失段落边界，不能据此验证原始 HTML 字节、提取器行为或当时的入库时间。时间与原始版本仍以[首次实验记录](012-fomc-frozen-evaluation.md)为准。这里未重建数据集，也未写入 P1。
 
 后续独立标注时，可先只给出四份原文，分别登记集体决定、每位投票人及偏好、缺席者和原文位置，再同上表比对。若出现争议，保留不同标注和对应句子。这四份一旦用于改规则，就只作回归样本。未进行新的样本外、行情或收益评估。
+
+## 双方案分句回归（2026-12-13，北京时间）
+
+使用研究台原有的四份声明包，来源为 Board of Governors of the Federal Reserve System。各份官方链接见上表，[原始字节哈希和段号](012-fomc-frozen-evaluation.md)沿用首次实验。开发时已看过表决标注和原文，四份材料从此仅作回归，不能据此评估泛化能力。未使用新样本或外部模型推理，仍缺独立盲标。
+
+[初版双方案探针](https://github.com/lse872317312010/QuantOs/blob/378e12c02cd4b7f7c8dac6c7d96c899607849e5e/tools/probe_p2_vote_groups.py)在 21 段均未返回分组。10 月和 12 月用 this action 指代集体决定，用 no change 表达维持，两个分句分别用逗号和分号连接。[本次候选](../../tools/probe_p2_vote_groups.py)只扩展这些句式。每段整段匹配，在提取器规范化后的段落内按字符定位，零起点、右端不含。两组共用一个段落引用。
+
+| 日期与段号 | 下调 50 bp | 维持 | 段落 evidence ID |
+| --- | --- | --- | --- |
+| 2025-10-29 第 5 段 | Miran `[287,411)` | Schmid `[417,522)` | `088b420c3eec8c8ddb4a94837ee1afee54a42e730d51b239eaf8296b732fa9f0` |
+| 2025-12-10 第 6 段 | Miran `[267,391)` | Goolsbee、Schmid `[397,525)` | `831f264a5471a89551506bd896cce862f7850747ad56b351fec07324142edc9a` |
+
+另 19 段未返回分组，含 7 月和 9 月的单方案反对票段。空结果不能推断一致通过。未识别集体行动或推断理由。冻结结构规则仍漏检 4 段，关键词仍误报 16 段。两套方法的任务不同，双方案结果不计入冻结评分。
+
+### 离线复验
+
+从研究台的 P2 检索复验页下载 `p2-fomc-2025-h2.zip`（SHA-256 为 `0c2ad53ba32636c30a967afc60016166d009547d43642252d5d16658c17e9f78`），核对后解压到仓库外。安装项目开发与研究依赖后，在仓库根目录将下方路径换成解压目录运行。只在临时库登记本次读入时刻，不恢复为历史可用时间。按原材料包逐段比较冻结输出和证据 ID，重开归档检查两次分组、时刻与位置是否一致。
+
+```bash
+PYTHONPATH=tools python - /path/to/unpacked-folder <<'PY'
+import json
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from evaluate_p2_dissent import COHORT, ingest, project, score
+from probe_p2_vote_groups import inspect_vote
+from quantos.data import AnalyticalCatalog
+from quantos.data.fomc import FomcArchive
+
+folder = Path(sys.argv[1])
+original = json.loads((folder / "evidence.json").read_text("utf-8"))["report"]
+with TemporaryDirectory() as tmp:
+    db = AnalyticalCatalog(Path(tmp) / "replay.duckdb")
+    archive = FomcArchive(db)
+    versions = [ingest(archive, folder, c) for c in COHORT]
+    rows = [project(archive, v) for v in versions]
+    assert rows == [d["rows"] for d in original["documents"]]
+    assert score(rows, COHORT) == original["metrics"]
+
+    def scan(source):
+        results = []
+        for v, paragraphs in zip(versions, rows, strict=True):
+            for row in paragraphs:
+                n = row["paragraph"]
+                vote = inspect_vote(source, v.canonical_uri, v.available_at, n)
+                assert vote.link.evidence_id == row["id"]
+                assert vote.link.content_sha256 == v.version_id
+                assert vote.link.available_at == v.available_at
+                for group in vote.groups:
+                    clause = v.paragraph(n)[slice(*group.span)]
+                    names, choice = clause.split(", who preferred ")
+                    assert names == " and ".join(group.voters)
+                    assert choice.removeprefix("to ") == group.preference
+                results.append(vote)
+        return results
+
+    votes = scan(archive)
+    assert votes == scan(FomcArchive(db))
+    print("replayed", len(votes))
+    for vote in votes:
+        if vote.groups:
+            print(vote.link.source_uri, vote.paragraph, vote.link.evidence_id, vote.groups)
+PY
+```
