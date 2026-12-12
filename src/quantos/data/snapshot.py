@@ -22,6 +22,9 @@ class SnapshotSourceQuery:
     value_columns: tuple[str, ...]
     prefix: str = ""
 
+    def value_key(self, column: str) -> str:
+        return f"{self.prefix}{column}"
+
 
 class SnapshotBuilder:
     """Assemble reproducible as-of views without looking beyond the requested timestamp."""
@@ -38,6 +41,16 @@ class SnapshotBuilder:
     ) -> MarketSnapshot:
         if as_of.tzinfo is None:
             raise ValueError("as_of must be timezone-aware")
+
+        # Resolve the output schema before any reads. Otherwise, the same key
+        # can silently change provenance as sources appear or disappear.
+        keys: set[str] = set()
+        for spec in sources:
+            for column in spec.value_columns:
+                key = spec.value_key(column)
+                if key in keys:
+                    raise ValueError(f"duplicate snapshot field: {key}")
+                keys.add(key)
 
         values: dict[str, Any] = {}
         quality_reports: list[DataQualityReport] = []
@@ -93,7 +106,7 @@ class SnapshotBuilder:
                 ))
                 continue
             for column in spec.value_columns:
-                values[f"{spec.prefix}{column}"] = row[column]
+                values[spec.value_key(column)] = row[column]
 
             quality_reports.append(
                 assess_data_quality(

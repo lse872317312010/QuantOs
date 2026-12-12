@@ -132,3 +132,60 @@ def test_legacy_event_only_source_cannot_leak_into_snapshot_or_health(tmp_path: 
     assert "ts_received" in snap.quality[0].issues[0]
     health = {report.source_id: report.state for report in catalog_health(catalog, as_of=cutoff)}
     assert health == {"old": DataQualityState.UNAVAILABLE, "local": DataQualityState.HEALTHY}
+
+
+@pytest.mark.parametrize("order", [("left", "right"), ("right", "left")])
+def test_snapshot_requires_distinct_keys_for_two_healthy_sources(tmp_path: Path, order) -> None:
+    cutoff = datetime(2026, 10, 4, tzinfo=UTC)
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    for name, price in (("left", 10), ("right", 20)):
+        path = tmp_path / f"{name}.parquet"
+        write_parquet(
+            path,
+            f"""
+            SELECT 'X' AS id, {price} AS mid,
+                   TIMESTAMPTZ '2026-10-04 00:00:00+00' AS ts_event, ts_event AS ts_received
+            """,
+        )
+        catalog.register_source(
+            DataSource(name, "fixture", "quotes", "parquet", expected_interval_s=5),
+            parquet_path=path,
+        )
+
+    builder = SnapshotBuilder(catalog)
+    distinct = tuple(
+        SnapshotSourceQuery(name, "ts_event", "id", ("mid",), name + "_") for name in order
+    )
+    snapshot = builder.build("X", as_of=cutoff, sources=distinct)
+    assert snapshot.values == {"left_mid": 10, "right_mid": 20}
+    assert snapshot.source_ids == order
+    assert all(report.state is DataQualityState.HEALTHY for report in snapshot.quality)
+
+    ambiguous = tuple(SnapshotSourceQuery(name, "ts_event", "id", ("mid",)) for name in order)
+    with pytest.raises(ValueError, match="duplicate snapshot field: mid"):
+        builder.build("X", as_of=cutoff, sources=ambiguous)
+
+
+@pytest.mark.parametrize(
+    "sources",
+    [
+        (SnapshotSourceQuery("missing", "ts", "id", ("mid", "mid"), "book_"),),
+        (
+            SnapshotSourceQuery("a", "ts", "id", ("mid",), "book_"),
+            SnapshotSourceQuery("b", "ts", "id", ("book_mid",)),
+        ),
+    ],
+)
+def test_snapshot_key_conflicts_are_rejected_before_catalog_access(
+    tmp_path: Path, monkeypatch, sources,
+) -> None:
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+
+    def unexpected_lookup(*args, **kwargs):
+        pytest.fail("ambiguous output keys must not depend on data availability")
+
+    monkeypatch.setattr(AnalyticalCatalog, "registered_sources", unexpected_lookup)
+    with pytest.raises(ValueError, match="duplicate snapshot field: book_mid"):
+        SnapshotBuilder(catalog).build(
+            "X", as_of=datetime(2026, 10, 4, tzinfo=UTC), sources=sources,
+        )
