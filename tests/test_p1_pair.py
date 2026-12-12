@@ -1,0 +1,152 @@
+"""Isolated synthetic inputs. Never exercise success using the real CSV pin."""
+
+from datetime import datetime
+from hashlib import sha256
+from pathlib import Path
+
+import pytest
+
+from quantos.data import AnalyticalCatalog, fomc
+from quantos.evidence.fomc import FomcStatementEvidenceProvider
+
+
+@pytest.fixture
+def probe(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "tools"))
+    import verify_p1_pair
+
+    return verify_p1_pair
+
+
+@pytest.fixture
+def pair(probe, tmp_path, monkeypatch):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return probe.RECORDED.astimezone(tz)
+
+    monkeypatch.setattr(fomc, "datetime", Clock)
+    db = tmp_path / "statements.duckdb"
+    archive = fomc.FomcArchive(AnalyticalCatalog(db))
+    body = b"".join(f"<p>Fixture {n}</p>".encode() for n in range(1, 6))
+    v = archive.record(probe.URI, body, published_at=probe.PUBLISHED, first_seen_at=probe.SEEN)
+    monkeypatch.setattr(probe, "BODY_SHA", v.version_id)
+    ids = {
+        n: FomcStatementEvidenceProvider(archive, probe.URI, n)
+        .evidence_link(probe.CUTOFF)
+        .evidence_id
+        for n in (1, 2, 5)
+    }
+    monkeypatch.setattr(probe, "CITATIONS", ids)
+    csv = tmp_path / "live_snapshot.csv"
+    csv.write_bytes(
+        b"observed_timestamp_ms,symbol,base_asset,inferred_underlying_ticker,bid,ask,mid,"
+        b"spread_bps,reference_price,reference_timestamp_ms,reference_lag_ms,"
+        b"external_calculation_id,book_age_ms,reference_receive_age_ms,book_update_id,"
+        b"observed_at_utc,available_timestamp_ms\n"
+        b"1796021168774,SPYBUSDT,SPY,SPY,10,12,11,1818.18,11,1796021167474,1300,"
+        b"1,150,0,,2026-11-30T14:46:08.774783+08:00,1796021168774\n"
+    )
+    monkeypatch.setattr(probe, "EXPECTED", {"bid": 10, "ask": 12, "reference_price": 11})
+    pin_csv(probe, csv, monkeypatch)
+    return db, csv
+
+
+def pin_csv(probe, csv, monkeypatch):
+    monkeypatch.setattr(probe, "CSV_SIZE", csv.stat().st_size)
+    monkeypatch.setattr(probe, "CSV_SHA", sha256(csv.read_bytes()).hexdigest())
+
+
+def test_missing_or_substitute_files_never_create_an_archive(probe, tmp_path):
+    with pytest.raises(ValueError, match="statements.duckdb, live_snapshot.csv"):
+        probe.verify(tmp_path)
+    assert not list(tmp_path.iterdir())
+    (tmp_path / "statements.duckdb").touch()
+    (tmp_path / "live_snapshot.csv").write_bytes(b"x" * 576)
+    with pytest.raises(ValueError, match="SHA-256"):
+        probe.verify(tmp_path)
+
+
+def test_isolated_replay_keeps_originals_and_reports_both_ages(probe, tmp_path, pair):
+    before = {p: p.read_bytes() for p in pair}
+    result = probe.verify(tmp_path)
+    assert result["as_of"] == "2026-11-30T06:46:08.775000+00:00"
+    assert set(result["statement"]["paragraph_ids"]) == {1, 2, 5}
+    assert result["market"]["values"] == {"bid": 10, "ask": 12, "reference_price": 11}
+    assert result["market"]["freshness_s"] == {
+        "binance.bstocks.book": 0.151,
+        "binance.bstocks.reference": 1.301,
+    }
+    assert result["market"]["fixed_input_after_30s"] == ["STALE", "STALE"]
+    assert {p: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "reason"),
+    [
+        (b".774783", b".774782", "before capture"),
+        (b".774783", b".774784", "pair unavailable"),
+        (b",10,12,", b",10,13,", "pair unavailable"),
+        (b",150,0,", b",149,0,", "event clocks"),
+    ],
+)
+def test_snapshot_must_match_even_after_byte_check(
+    probe, tmp_path, pair, monkeypatch, old, new, reason
+):
+    _, csv = pair
+    csv.write_bytes(csv.read_bytes().replace(old, new))
+    pin_csv(probe, csv, monkeypatch)
+    with pytest.raises(ValueError, match=reason):
+        probe.verify(tmp_path)
+
+
+def test_uncheckpointed_or_changed_statement_blocks_pair(probe, tmp_path, pair):
+    db, _ = pair
+    wal = db.with_suffix(".duckdb.wal")
+    wal.touch()
+    with pytest.raises(ValueError, match="checkpoint"):
+        probe.verify(tmp_path)
+    wal.unlink()
+    with AnalyticalCatalog(db).connection() as con:
+        con.execute("UPDATE quantos_fomc_statements SET first_seen_at = published_at")
+    with pytest.raises(ValueError, match="unexpected active"):
+        probe.verify(tmp_path)
+
+
+def test_wrong_citation_blocks_pair(probe, tmp_path, pair, monkeypatch):
+    monkeypatch.setitem(probe.CITATIONS, 5, probe.CITATIONS[2])
+    with pytest.raises(ValueError, match="paragraph 5"):
+        probe.verify(tmp_path)
+
+
+def test_copy_race_aborts_before_loading_database(probe, tmp_path, pair, monkeypatch):
+    copyfile = probe.shutil.copyfile
+
+    def concurrent_write(source, target):
+        copyfile(source, target)
+        source.with_suffix(".duckdb.wal").touch()
+
+    monkeypatch.setattr(probe.shutil, "copyfile", concurrent_write)
+    with pytest.raises(ValueError, match="changed during copy"):
+        probe.verify(tmp_path)
+
+
+def test_revision_at_cutoff_cannot_be_hidden_by_pinned_id(probe, tmp_path, pair, monkeypatch):
+    db, _ = pair
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return probe.CUTOFF.astimezone(tz)
+
+    monkeypatch.setattr(fomc, "datetime", Clock)
+    archive = fomc.FomcArchive(AnalyticalCatalog(db))
+    archive.record(
+        probe.URI,
+        b"<p>Replacement.</p>",
+        published_at=probe.PUBLISHED,
+        first_seen_at=probe.CUTOFF,
+        supersedes_version_id=probe.BODY_SHA,
+    )
+    with pytest.raises(ValueError, match="unexpected active"):
+        probe.verify(tmp_path)

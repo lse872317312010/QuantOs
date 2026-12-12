@@ -1,0 +1,161 @@
+"""Offline consistency check for the specific #23/#56 pair, never a stage approval."""
+
+import argparse
+import json
+import shutil
+from datetime import datetime, timedelta
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import duckdb
+from probe_p2_graphiti import BODY_SHA, PUBLISHED, TICK, URI
+
+from bstocks_alpha.data_plane import BOOK_SOURCE_ID, REFERENCE_SOURCE_ID, register_basis_csv
+from quantos.data import AnalyticalCatalog, DataQualityState, SnapshotBuilder, SnapshotSourceQuery
+from quantos.data.catalog import SourceAvailabilityError
+from quantos.data.fomc import FomcArchive
+from quantos.evidence.fomc import FomcStatementEvidenceProvider
+
+CSV_SHA = "d1544d946fe1c173daa72be4017b6e816cb914c8b24da1d5c22fe31aa142ca58"
+CSV_SIZE = 576
+SEEN = datetime.fromisoformat("2026-11-30T02:36:09.263470Z")
+RECORDED = datetime.fromisoformat("2026-11-30T02:46:00.268472Z")
+CAPTURE = datetime.fromisoformat("2026-11-30T06:46:08.774783Z")
+CUTOFF = datetime.fromisoformat("2026-11-30T06:46:08.775Z")
+CITATIONS = {
+    1: "cf471d26fc1bca00df5b51c0c52f594d4d08c946307349a68837d3a231db2b8c",
+    2: "a5464a08efbd328c1577c930bdf146201d4220dc35da083b338e350884a74a9e",
+    5: "fd2b7d338180fc02a18c2d0144ffcc132b981944e08dfa609eeef5ecad33d866",
+}
+EXPECTED = {"bid": 734.89, "ask": 734.92, "reference_price": 735.04}
+QUERIES = (
+    SnapshotSourceQuery(BOOK_SOURCE_ID, "ts_event", "instrument_id", ("bid", "ask")),
+    SnapshotSourceQuery(REFERENCE_SOURCE_ID, "ts_event", "instrument_id", ("reference_price",)),
+)
+
+
+def _statement(archive: FomcArchive) -> dict:
+    try:
+        archive.as_of(URI, RECORDED - TICK)
+    except SourceAvailabilityError as error:
+        if not str(error).startswith("no matching FOMC statement version"):
+            raise
+    else:
+        raise ValueError("statement visible before recording")
+
+    version = archive.as_of(URI, CUTOFF)
+    if (
+        version.version_id != BODY_SHA
+        or version.revision != 1
+        or version.supersedes_version_id is not None
+        or version.published_at != PUBLISHED
+        or version.first_seen_at != SEEN
+        or version.recorded_at != RECORDED
+        or version.available_at != RECORDED
+        or archive.as_of(URI, RECORDED) != version
+    ):
+        raise ValueError("unexpected active statement or clock")
+    for number, expected in CITATIONS.items():
+        link = FomcStatementEvidenceProvider(archive, URI, number).evidence_link(CUTOFF)
+        if link.evidence_id != expected or link.content_sha256 != BODY_SHA:
+            raise ValueError(f"citation mismatch at paragraph {number}")
+    return {
+        "uri": URI,
+        "version": version.version_id,
+        "published_at": version.published_at.isoformat(),
+        "first_seen_at": version.first_seen_at.isoformat(),
+        "recorded_at": version.recorded_at.isoformat(),
+        "available_at": version.available_at.isoformat(),
+        "extraction": version.extraction_version,
+        "paragraph_ids": CITATIONS,
+    }
+
+
+def _market(catalog: AnalyticalCatalog) -> dict:
+    builder = SnapshotBuilder(catalog)
+
+    def snapshot(at):
+        result = builder.build("SPYBUSDT.BINANCE", as_of=at, sources=QUERIES)
+        if tuple(q.source_id for q in result.quality) != (BOOK_SOURCE_ID, REFERENCE_SOURCE_ID):
+            raise ValueError("missing or unexpected quality sources")
+        return result
+
+    early = snapshot(CAPTURE - TICK)
+    if early.values or any(
+        q.state != DataQualityState.UNAVAILABLE or q.issues != ("no observations",)
+        for q in early.quality
+    ):
+        raise ValueError("expected no observations before capture")
+    for at in (CAPTURE, CUTOFF):
+        pair = snapshot(at)
+        if pair.values != EXPECTED or any(
+            q.state != DataQualityState.HEALTHY for q in pair.quality
+        ):
+            raise ValueError("pair unavailable, unhealthy or different")
+    if tuple(q.freshness_s for q in pair.quality) != (0.151, 1.301):
+        raise ValueError("unexpected event clocks")
+    late = snapshot(CUTOFF + timedelta(seconds=30))
+    if late.values != EXPECTED or any(q.state != DataQualityState.STALE for q in late.quality):
+        raise ValueError("expected stale quotes on fixed input")
+    return {
+        "csv_sha256": CSV_SHA,
+        "capture": CAPTURE.isoformat(),
+        "values": pair.values,
+        "freshness_s": {q.source_id: q.freshness_s for q in pair.quality},
+        "fixed_input_after_30s": [q.state for q in late.quality],
+    }
+
+
+def verify(folder: Path) -> dict:
+    """Use only the trusted, closed original archive and the exact pinned CSV."""
+    database = folder / "statements.duckdb"
+    source = folder / "live_snapshot.csv"
+    missing = [path.name for path in (database, source) if not path.is_file()]
+    if missing:
+        raise ValueError("missing originals: " + ", ".join(missing))
+    with source.open("rb") as stream:
+        data = stream.read(CSV_SIZE + 1)
+    if len(data) != CSV_SIZE or sha256(data).hexdigest() != CSV_SHA:
+        raise ValueError("unexpected live_snapshot.csv size or SHA-256")
+
+    # Catalog construction can issue DDL. Never open the original database for writing.
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        copy = root / "statements.duckdb"
+        wal = database.with_suffix(".duckdb.wal")
+        before = database.stat()
+        if wal.exists():
+            raise ValueError("close and checkpoint the statement archive first")
+        shutil.copyfile(database, copy)
+        after = database.stat()
+        if (
+            wal.exists()
+            or before.st_mtime_ns != after.st_mtime_ns
+            or before.st_size != after.st_size
+        ):
+            raise ValueError("statement archive changed during copy")
+        statement = _statement(FomcArchive(AnalyticalCatalog(copy)))
+        capture = root / "capture.csv"
+        capture.write_bytes(data)
+        catalog = AnalyticalCatalog(root / "market.duckdb")
+        paths = register_basis_csv(catalog, capture, output_dir=root / "parquet")
+        market = _market(catalog)
+    return {
+        "scope": "issue-23-same-cutoff-only",
+        "duckdb_version": duckdb.__version__,
+        "rebuilt_parquet": [path.name for path in paths],
+        "as_of": CUTOFF.isoformat(),
+        "statement": statement,
+        "market": market,
+    }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("folder", type=Path)
+    args = parser.parse_args()
+    try:
+        print(json.dumps(verify(args.folder), indent=2))
+    except ValueError as exc:
+        parser.error(str(exc))
