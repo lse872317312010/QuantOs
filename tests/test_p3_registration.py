@@ -1,0 +1,307 @@
+"""Test the journal with real files and independent connections, never live predictions."""
+
+import json
+import multiprocessing
+import os
+import sqlite3
+from contextlib import closing
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from quantos.decision import registration as reg
+from quantos.learning import SessionCloseHorizon
+
+
+@pytest.fixture
+def demo(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "tools"))
+    import probe_p3_registration
+
+    return probe_p3_registration
+
+
+@pytest.fixture
+def journal(tmp_path):
+    return reg.ForecastJournal.create(tmp_path / "forecast #1.sqlite")
+
+
+@pytest.fixture
+def args(demo):
+    plan, item = demo.draft(), demo.candidate()
+    return plan, item, demo.fixture_review(plan, item, demo.AT)
+
+
+def test_workspace_rehearsal_and_original_kept(demo):
+    report = demo.run()
+    assert report["mode"] == "synthetic"
+    assert [len(f["digests"]) for f in report["frames"]] == [1, 1, 1, 1, 1, 2, 3]
+    first, second, cancelled = report["entries"]
+    assert first["payload"]["proposal"]["probability"] == 0.55
+    assert second["payload"]["proposal"]["probability"] == 0.65
+    assert second["payload"]["proposal"]["supersedes"] == first["id"]
+    assert cancelled["payload"]["original"] == second["digest"]
+
+
+def _writer(path, inputs, barrier, results):
+    barrier.wait(timeout=20)
+    try:
+        results.put(reg.ForecastJournal(path).register(*inputs).digest)
+    except ValueError as exc:
+        results.put(str(exc))
+
+
+@pytest.mark.parametrize("mutation", ["same", "different-content", "different-id"])
+def test_concurrent_processes_have_one_winner(journal, args, demo, mutation):
+    plan, item, review = args
+    if mutation == "different-id":
+        plan = replace(plan, forecast_id="other")
+    elif mutation == "different-content":
+        plan = replace(plan, probability=0.25)
+    competing = (plan, item, demo.fixture_review(plan, item, review.reviewed_at))
+    ctx = multiprocessing.get_context("spawn")
+    barrier = ctx.Barrier(2)
+    queue = ctx.Queue()
+    jobs = [
+        ctx.Process(target=_writer, args=(journal.path, a, barrier, queue))
+        for a in [args, competing]
+    ]
+    try:
+        for job in jobs:
+            job.start()
+        for job in jobs:
+            job.join(timeout=25)
+            assert job.exitcode == 0
+        results = [queue.get(timeout=2) for _ in jobs]
+    finally:
+        for job in jobs:
+            if job.is_alive():
+                job.kill()
+                job.join()
+        queue.close()
+    (winner,) = journal.entries("demo")
+    if mutation == "same":
+        assert results == [winner.digest, winner.digest]
+    else:
+        reason = (
+            "forecast identifier conflict"
+            if mutation == "different-content"
+            else "stale predecessor or version conflict"
+        )
+        assert sorted(results) == sorted([winner.digest, reason])
+
+
+def _crash(path, inputs, before):
+    if before:
+        insert = reg._insert
+
+        def stop_after_sql(db, entry):
+            insert(db, entry)
+            os._exit(71)
+
+        reg._insert = stop_after_sql
+    reg.ForecastJournal(path).register(*inputs)
+    os._exit(72)
+
+
+@pytest.mark.parametrize("before", [True, False])
+def test_abrupt_exit_either_side_of_commit(journal, args, before):
+    child = multiprocessing.get_context("spawn").Process(
+        target=_crash,
+        args=(journal.path, args, before),
+    )
+    child.start()
+    child.join(timeout=25)
+    if child.is_alive():
+        child.kill()
+        child.join()
+    assert child.exitcode == (71 if before else 72)
+    recovered = reg.ForecastJournal(journal.path)
+    old = recovered.entries("demo")
+    assert len(old) == (0 if before else 1)
+    entry = recovered.register(*args)
+    assert recovered.entries("demo") == (entry,)
+    if old:
+        assert entry == old[0]
+
+
+def test_append_withdrawal_and_idempotent_retry(journal, args):
+    original = journal.register(*args)
+    receipt = journal.withdraw("f1", reviewer="fixture", reason="withdraw")
+    assert journal.withdraw("f1", reviewer="fixture", reason="withdraw") == receipt
+    assert journal.register(*args) == original
+    assert json.loads(receipt.payload)["original"] == original.digest
+    with pytest.raises(ValueError, match="withdrawal conflict"):
+        journal.withdraw("f1", reviewer="fixture", reason="revision")
+    with pytest.raises(ValueError, match="unknown"):
+        journal.withdraw("missing", reviewer="fixture", reason="withdraw")
+    assert journal.entries("demo") == (original, receipt)
+
+
+@pytest.mark.parametrize(("version", "parent"), [(1, "f1"), (3, "f1"), (2, None), (2, "other")])
+def test_predecessor_and_revision_must_match(journal, args, demo, version, parent):
+    first = journal.register(*args)
+    plan, item, _ = args
+    new = replace(
+        plan,
+        forecast_id="other-forecast",
+        supersedes=parent,
+        hypothesis=replace(plan.hypothesis, version=version),
+    )
+    with pytest.raises(ValueError, match="version conflict"):
+        journal.register(new, item, demo.fixture_review(new, item, first.recorded_at))
+    assert journal.entries("demo") == (first,)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "probability",
+        "benchmark",
+        "event_definition",
+        "input_version",
+        "model_version",
+        "rule_version",
+        "prompt_version",
+        "horizon_seconds",
+        "risk",
+    ],
+)
+def test_review_cannot_be_reused_after_edit(args, journal, field):
+    plan, item, review = args
+    if field == "risk":
+        item = replace(item, risk=replace(item.risk, overall_score=0.3))
+    elif field in ("benchmark", "horizon_seconds"):
+        value = "new" if field == "benchmark" else 12
+        plan = replace(plan, hypothesis=replace(plan.hypothesis, **{field: value}))
+    else:
+        plan = replace(plan, **{field: 0.5 if field == "probability" else "new"})
+    with pytest.raises(ValueError, match="approved review"):
+        journal.register(plan, item, review)
+    assert not journal.entries("demo")
+
+
+def test_blocked_missing_ambiguous_and_tampered_inputs_fail_closed(journal, args, demo):
+    plan, item, review = args
+    (ev,) = item.evidence
+    for key in ("version_id", "canonical_uri", "source_family", "first_seen_at", "recorded_at"):
+        bad = replace(ev, metadata=ev.metadata | {key: "changed"})
+        with pytest.raises(ValueError, match="provenance"):
+            journal.register(plan, replace(item, evidence=(bad,)), review)
+    for other in [
+        demo.candidate(missing=True),
+        demo.candidate(veto=True),
+        replace(item, evidence=()),
+        replace(item, evidence=(ev, ev)),
+    ]:
+        with pytest.raises(ValueError, match="blocked|ambiguous"):
+            journal.register(plan, other, review)
+    for decision in [None, replace(review, approved=False), replace(review, approved=1)]:
+        with pytest.raises(ValueError, match="approved review"):
+            journal.register(plan, item, decision)
+    assert not journal.entries("demo")
+
+
+def test_future_review_and_late_evidence_are_not_backdated(journal, args, demo, monkeypatch):
+    plan, item, review = args
+    later = demo.AT + timedelta(microseconds=1)
+    monkeypatch.setattr(reg, "_now", lambda: demo.AT)
+    with pytest.raises(ValueError, match="future"):
+        journal.register(plan, item, replace(review, reviewed_at=later))
+    link = replace(demo.LINK, recorded_at=later)
+    h = replace(plan.hypothesis, registered_at=later, evidence=(link,))
+    with pytest.raises(ValueError, match="provenance"):
+        journal.register(replace(plan, hypothesis=h), item, review)
+    with pytest.raises(ValueError, match="timezone-aware"):
+        replace(review, reviewed_at=later.replace(tzinfo=None))
+    assert not journal.entries("demo")
+
+
+@pytest.mark.parametrize(
+    "at",
+    [
+        datetime(2026, 3, 8, 6, 30, tzinfo=UTC),
+        datetime(2026, 11, 1, 5, 30, tzinfo=UTC),
+        datetime(2026, 1, 1, 23, 30, tzinfo=UTC),
+    ],
+)
+def test_actual_clock_frozen_on_first_success(journal, args, at, monkeypatch):
+    plan, item, decision = args
+    review = replace(decision, reviewed_at=at.astimezone(ZoneInfo("America/New_York")))
+    monkeypatch.setattr(reg, "_now", lambda: at)
+    logged = journal.register(plan, item, review)
+    assert logged.recorded_at == at
+    assert logged.target_end == at + timedelta(hours=1)
+    monkeypatch.setattr(reg, "_now", lambda: at + timedelta(days=1))
+    assert journal.register(plan, item, review) == logged
+
+
+def test_session_target_is_frozen_at_write(journal, demo, args, monkeypatch):
+    plan, item, _ = args
+    rule = SessionCloseHorizon.from_calendar(
+        "XNYS",
+        1,
+        start=date(2026, 1, 1),
+        end=date(2026, 12, 31),
+    )
+    plan = replace(
+        plan, hypothesis=replace(plan.hypothesis, horizon_seconds=None, session_horizon=rule)
+    )
+    at = datetime(2026, 11, 25, 21, tzinfo=UTC)
+    monkeypatch.setattr(reg, "_now", lambda: at)
+    decision = demo.fixture_review(plan, item, at)
+    assert journal.register(plan, item, decision).target_end == datetime(
+        2026, 11, 27, 18, tzinfo=UTC
+    )
+
+
+def test_missing_file_and_mutation_do_not_silently_rewrite(journal, args):
+    logged = journal.register(*args)
+    with pytest.raises(FileExistsError):
+        reg.ForecastJournal.create(journal.path)
+    with closing(sqlite3.connect(journal.path)) as db:
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            db.execute("UPDATE forecast_events SET payload = '{}'")
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            db.execute("DELETE FROM forecast_events")
+        db.rollback()
+        assert journal.entries("demo") == (logged,)
+        db.execute("DROP TRIGGER prevent_event_change")
+        db.execute("UPDATE forecast_events SET payload = '{}'")
+        db.commit()
+    with pytest.raises(ValueError, match="digest mismatch"):
+        journal.entries("demo")
+    journal.path.unlink()
+    with pytest.raises(sqlite3.OperationalError):
+        journal.register(*args)
+    assert not journal.path.exists()
+
+
+def test_registration_rejects_old_revision_review_and_backward_clock(
+    demo, journal, args, monkeypatch
+):
+    plan, item, _ = args
+    now = demo.AT + timedelta(days=1)
+    monkeypatch.setattr(reg, "_now", lambda: now)
+    original = journal.register(*args)
+    updated = replace(
+        plan,
+        forecast_id="next",
+        supersedes=plan.forecast_id,
+        hypothesis=replace(plan.hypothesis, version=2),
+    )
+    with pytest.raises(ValueError, match="stale review"):
+        journal.register(updated, item, demo.fixture_review(updated, item, demo.AT))
+    monkeypatch.setattr(reg, "_now", lambda: demo.AT)
+    with pytest.raises(ValueError, match="predates"):
+        journal.withdraw("f1", reviewer="fixture", reason="withdraw")
+    independent = replace(
+        plan, forecast_id="another", hypothesis=replace(plan.hypothesis, hypothesis_id="other")
+    )
+    with pytest.raises(ValueError, match="clock moved backwards"):
+        journal.register(independent, item, demo.fixture_review(independent, item, demo.AT))
+    assert journal.entries("demo") == (original,)
+    assert not journal.entries("other")
