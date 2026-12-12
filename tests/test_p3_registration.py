@@ -358,3 +358,86 @@ def test_sqlite_backup_restores_only_committed_chain(journal, args, demo, monkey
     receipt = restored.withdraw(second.forecast_id, reviewer="fixture", reason="restore-only")
     assert reg.ForecastJournal(backup_path).entries("demo") == (first, withdrawn, second, receipt)
     assert journal.entries("demo") == (first, withdrawn, second)
+
+
+@pytest.mark.parametrize("kind", ["register", "withdraw"])
+@pytest.mark.parametrize("collision", ["forecast", "version", "sequence"])
+def test_independent_import_cannot_replace_valid_history(
+    journal, args, demo, tmp_path, kind, collision
+):
+    """Even a row with a valid digest from a separate rehearsal must not replace history."""
+    plan, item, _ = args
+    original = journal.register(*args)
+    withdrawal = journal.withdraw(original.forecast_id, reviewer="fixture", reason="original")
+    donor = reg.ForecastJournal.create(tmp_path / "other.sqlite")
+    changed = replace(
+        plan,
+        forecast_id=plan.forecast_id if collision == "forecast" else "other-id",
+        hypothesis=replace(
+            plan.hypothesis, hypothesis_id="demo" if collision == "version" else "other"
+        ),
+        probability=0.65,
+    )
+    donor.register(changed, item, demo.fixture_review(changed, item, demo.AT))
+    donor.withdraw(changed.forecast_id, reviewer="fixture", reason="different")
+    with closing(sqlite3.connect(donor.path)) as db:
+        row = db.execute("SELECT * FROM forecast_events WHERE kind=?", (kind,)).fetchone()
+    # Isolate the natural keys from the explicit primary key.
+    if collision != "sequence":
+        row = (*row[:-1], None)
+    with closing(sqlite3.connect(journal.path)) as db:
+        db.execute("PRAGMA recursive_triggers=OFF")
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            db.execute("INSERT OR REPLACE INTO forecast_events VALUES (?,?,?,?,?,?,?,?,?)", row)
+        db.commit()
+    reopened = reg.ForecastJournal(journal.path)
+    assert reopened.entries("demo") == (original, withdrawal)
+    assert not reopened.entries("other")
+    assert reopened.register(*args) == original
+    assert reopened.withdraw(original.forecast_id, reviewer="fixture", reason="original") == withdrawal
+
+
+def test_legacy_guard_install_is_atomic_and_survives_backup(journal, args, tmp_path, monkeypatch):
+    original = journal.register(*args)
+    with closing(sqlite3.connect(journal.path)) as db:
+        db.execute("DROP TRIGGER prevent_event_replace")
+        db.commit()
+
+    def guard_present():
+        with closing(sqlite3.connect(journal.path)) as db:
+            return db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='prevent_event_replace'"
+            ).fetchone() is not None
+
+    assert journal.entries("demo") == (original,)
+    assert journal.register(*args) == original
+    assert not guard_present()
+    insert = reg._insert
+
+    def interrupt(db, entry):
+        insert(db, entry)
+        raise RuntimeError("interrupted")
+
+    withdrawal = {"reviewer": "fixture", "reason": "withdraw"}
+    with monkeypatch.context() as patch:
+        patch.setattr(reg, "_insert", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            journal.withdraw(original.forecast_id, **withdrawal)
+    assert not guard_present()
+    assert journal.entries("demo") == (original,)
+
+    withdrawn = journal.withdraw(original.forecast_id, **withdrawal)
+    assert guard_present()
+    restored = reg.ForecastJournal(tmp_path / "restored.sqlite")
+    with (
+        closing(sqlite3.connect(journal.path)) as source,
+        closing(sqlite3.connect(restored.path)) as db,
+    ):
+        source.backup(db)
+        db.execute("PRAGMA recursive_triggers=OFF")
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            db.execute(
+                "REPLACE INTO forecast_events SELECT * FROM forecast_events WHERE kind='withdraw'"
+            )
+        db.commit()
+    assert restored.entries("demo") == journal.entries("demo") == (original, withdrawn)

@@ -135,6 +135,20 @@ class JournalEntry:
         return _digest(_encode(asdict(self)))
 
 
+# REPLACE deletes conflicting rows without firing DELETE triggers on connections
+# with recursive_triggers off. Reject conflicts before SQLite resolves them.
+_REPLACE_GUARD = """
+CREATE TRIGGER IF NOT EXISTS prevent_event_replace BEFORE INSERT ON forecast_events
+WHEN EXISTS (
+    SELECT 1 FROM forecast_events
+    WHERE sequence = NEW.sequence
+       OR (forecast_id = NEW.forecast_id AND kind = NEW.kind)
+       OR (hypothesis_id = NEW.hypothesis_id AND version = NEW.version AND kind = NEW.kind)
+)
+BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+"""
+
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS forecast_events (
     forecast_id TEXT NOT NULL,
@@ -153,7 +167,7 @@ CREATE TRIGGER IF NOT EXISTS prevent_event_change BEFORE UPDATE ON forecast_even
 BEGIN SELECT RAISE(ABORT, 'append-only'); END;
 CREATE TRIGGER IF NOT EXISTS prevent_event_delete BEFORE DELETE ON forecast_events
 BEGIN SELECT RAISE(ABORT, 'append-only'); END;
-"""
+""" + _REPLACE_GUARD
 
 
 @contextmanager
@@ -185,8 +199,13 @@ def _insert(db: sqlite3.Connection, entry: JournalEntry) -> JournalEntry:
     latest = db.execute("SELECT * FROM forecast_events ORDER BY sequence DESC LIMIT 1").fetchone()
     if latest and _read(latest).recorded_at > entry.recorded_at:
         raise ValueError("registration clock moved backwards")
+    # Upgrade older rehearsals atomically with their first new append. Reads and
+    # idempotent retries never change the schema. BEGIN IMMEDIATE holds the writer
+    # lock, so give the BEFORE trigger an explicit sequence, not an undefined rowid.
+    db.execute(_REPLACE_GUARD)
+    sequence = latest[-1] + 1 if latest else 1
     db.execute(
-        "INSERT INTO forecast_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+        "INSERT INTO forecast_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             entry.forecast_id,
             entry.kind,
@@ -196,6 +215,7 @@ def _insert(db: sqlite3.Connection, entry: JournalEntry) -> JournalEntry:
             entry.target_end.isoformat(),
             entry.payload,
             entry.digest,
+            sequence,
         ),
     )
     return entry
