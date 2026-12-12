@@ -19,7 +19,25 @@ _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 class SourceAvailabilityError(ValueError):
-    """The source lacks a verifiable clock for point-in-time queries."""
+    """The source cannot supply a verifiable point-in-time result."""
+
+
+@contextmanager
+def _parquet_read(source_id: str, operation: str) -> Iterator[None]:
+    """Isolate input failures without hiding query errors or engine interruptions."""
+    try:
+        yield
+    except duckdb.Error as exc:
+        # DuckDB 1.5.6 exposes some Parquet metadata/page decoding failures
+        # as a plain Error, not an IOException or InvalidInputException.
+        protocol_error = type(exc) is duckdb.Error and str(exc).startswith("TProtocolException:")
+        if not protocol_error and not isinstance(
+            exc, (duckdb.IOException, duckdb.InvalidInputException, duckdb.SerializationException)
+        ):
+            raise
+        raise SourceAvailabilityError(
+            f"{source_id} cannot {operation} its Parquet dataset"
+        ) from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,10 +259,8 @@ class AnalyticalCatalog:
             availability = metadata.get("availability_column", "ts_received")
             sequence = metadata.get("sequence_column")
             self._require_identifier(availability)
-            try:
+            with _parquet_read(source_id, "open"):
                 fields = con.execute("DESCRIBE SELECT * FROM read_parquet(?)", [parquet_path]).fetchall()
-            except (duckdb.IOException, duckdb.InvalidInputException) as exc:
-                raise SourceAvailabilityError(f"{source_id} cannot open its Parquet dataset") from exc
             schema = {row[0]: row[1] for row in fields}
             for clock in (timestamp_column, availability):
                 if schema.get(clock) != "TIMESTAMP WITH TIME ZONE":
@@ -279,9 +295,10 @@ class AnalyticalCatalog:
                 WHERE {" AND ".join(where)}
                 ORDER BY {", ".join(order)} LIMIT ?
             """
-            result = con.execute(query, params)
-            names = [description[0] for description in result.description]
-            return [dict(zip(names, row, strict=True)) for row in result.fetchall()]
+            with _parquet_read(source_id, "read"):
+                result = con.execute(query, params)
+                names = [description[0] for description in result.description]
+                return [dict(zip(names, row, strict=True)) for row in result.fetchall()]
 
     @staticmethod
     def _require_identifier(value: str) -> None:
