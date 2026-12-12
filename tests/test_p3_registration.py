@@ -305,3 +305,56 @@ def test_registration_rejects_old_revision_review_and_backward_clock(
         journal.register(independent, item, demo.fixture_review(independent, item, demo.AT))
     assert journal.entries("demo") == (original,)
     assert not journal.entries("other")
+
+
+def test_sqlite_backup_restores_only_committed_chain(journal, args, demo, monkeypatch, tmp_path):
+    """A backup made inside an in-flight write must not expose that pending event."""
+    plan, item, _ = args
+    monkeypatch.setattr(reg, "_now", lambda: demo.AT)
+    first = journal.register(*args)
+    withdrawn = journal.withdraw(first.forecast_id, reviewer="fixture", reason="withdraw")
+    revised = replace(
+        plan,
+        forecast_id="backup-next",
+        supersedes=first.forecast_id,
+        hypothesis=replace(plan.hypothesis, version=2),
+    )
+    revised_at = demo.AT + timedelta(seconds=1)
+    decision = demo.fixture_review(revised, item, revised_at)
+    monkeypatch.setattr(reg, "_now", lambda: revised_at)
+    backup_path = tmp_path / "backup.sqlite"
+    insert = reg._insert
+
+    def backup_before_commit(db, entry):
+        result = insert(db, entry)
+        assert db.in_transaction
+        assert db.execute("SELECT COUNT(*) FROM forecast_events").fetchone() == (3,)
+        with (
+            closing(sqlite3.connect(journal.path.as_uri() + "?mode=ro", uri=True)) as source,
+            closing(sqlite3.connect(backup_path)) as destination,
+        ):
+            source.backup(destination)
+        return result
+
+    monkeypatch.setattr(reg, "_insert", backup_before_commit)
+    second = journal.register(revised, item, decision)
+    monkeypatch.setattr(reg, "_insert", insert)
+
+    restored = reg.ForecastJournal(backup_path)
+    assert journal.entries("demo") == (first, withdrawn, second)
+    assert restored.entries("demo") == (first, withdrawn)
+    with closing(sqlite3.connect(backup_path)) as db:
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            db.execute("DELETE FROM forecast_events")
+        db.rollback()
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            db.execute("UPDATE forecast_events SET payload = '{}'")
+        db.rollback()
+    assert restored.register(*args) == first
+    assert restored.withdraw(first.forecast_id, reviewer="fixture", reason="withdraw") == withdrawn
+    assert restored.register(revised, item, decision) == second
+    assert restored.entries("demo") == journal.entries("demo")
+    receipt = restored.withdraw(second.forecast_id, reviewer="fixture", reason="restore-only")
+    assert reg.ForecastJournal(backup_path).entries("demo") == (first, withdrawn, second, receipt)
+    assert journal.entries("demo") == (first, withdrawn, second)
