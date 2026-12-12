@@ -4,6 +4,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from quantos.data import (
+    DataQualityReport,
     DataQualityState,
     DataSource,
     Instrument,
@@ -91,3 +92,51 @@ def test_instrument_identity_keeps_raw_symbol_separate() -> None:
         quote_currency="USDT",
     )
     assert instrument.instrument_id.endswith(".BINANCE")
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), True])
+def test_unusable_cadence_cannot_disable_stale_detection(bad):
+    with pytest.raises(ValueError, match="expected_interval_s"):
+        DataSource("demo", "fixture", "book", "test", expected_interval_s=bad)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), True])
+def test_unusable_multiplier_cannot_turn_old_data_healthy(bad):
+    source = DataSource("demo", "fixture", "book", "test", expected_interval_s=1)
+    with pytest.raises(ValueError, match="stale_after_intervals"):
+        assess_data_quality(
+            source, as_of=NOW, last_event_at=NOW - timedelta(days=1),
+            observed_count=1, stale_after_intervals=bad,
+        )
+
+
+def test_finite_inputs_must_produce_a_finite_staleness_limit():
+    source = DataSource("demo", "fixture", "book", "test", expected_interval_s=1e308)
+    with pytest.raises(ValueError, match="stale limit"):
+        assess_data_quality(source, as_of=NOW, last_event_at=NOW, observed_count=1)
+
+
+@pytest.mark.parametrize("field", ["observed_count", "expected_count"])
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), 1.5, True])
+def test_invalid_counts_do_not_produce_completeness(field, bad):
+    source = DataSource("demo", "fixture", "book", "test")
+    counts = {"observed_count": 1, "expected_count": 2, field: bad}
+    with pytest.raises(ValueError, match=field):
+        assess_data_quality(source, as_of=NOW, last_event_at=NOW, **counts)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), True])
+def test_non_numeric_or_unbounded_freshness_is_never_a_valid_report(bad):
+    with pytest.raises(ValueError, match="freshness_s"):
+        DataQualityReport("demo", NOW, DataQualityState.HEALTHY, bad, 1.0)
+
+
+def test_valid_boundary_and_zero_expected_count_keep_their_meaning():
+    source = DataSource("demo", "fixture", "book", "test", expected_interval_s=0.5)
+    report = assess_data_quality(
+        source, as_of=NOW, last_event_at=NOW - timedelta(seconds=1.5),
+        observed_count=1, expected_count=0,
+    )
+    assert report.state is DataQualityState.HEALTHY
+    assert report.completeness == 1.0
+    assert report.freshness_s == 1.5
