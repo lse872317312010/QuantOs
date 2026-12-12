@@ -175,3 +175,63 @@ def test_missing_invalid_and_corrupt_inputs_degrade_through_evidence_engine(arch
     with repo.catalog.connection() as con:
         con.execute("UPDATE quantos_fomc_statements SET raw_body = ?", [BODY])
     assert "SHA-256 mismatch" in failure()
+
+
+@pytest.mark.parametrize("offset_days", [-1, 1], ids=["premature", "delayed"])
+def test_inconsistent_availability_neither_leaks_revision_nor_revives_old_text(
+    archive, offset_days,
+):
+    repo, clock = archive
+    first = repo.record(URI, BODY, published_at=PUBLISHED, first_seen_at=SEEN)
+    clock.current += timedelta(days=2)
+    second = repo.record(
+        URI, REVISION, published_at=PUBLISHED, first_seen_at=clock.current,
+        supersedes_version_id=first.version_id,
+    )
+    shifted = second.available_at + timedelta(days=offset_days)
+    with repo.catalog.connection() as con:
+        con.execute(
+            "UPDATE quantos_fomc_statements SET available_at = ? WHERE revision = 2", [shifted],
+        )
+
+    # Both clocks place the revision in the future at the earlier cutoff.
+    cutoff = min(shifted, second.available_at)
+    assert repo.as_of(URI, cutoff - timedelta(microseconds=1)) == first
+    assert repo.as_of(URI, cutoff, version_id=first.version_id) == first
+    provider = FomcStatementEvidenceProvider(repo, URI, 2)
+    with pytest.raises(SourceAvailabilityError, match="available_at"):
+        repo.as_of(URI, cutoff)
+    with pytest.raises(SourceAvailabilityError, match="available_at"):
+        provider.evidence_link(cutoff, version_id=second.version_id)
+    with pytest.raises(SourceAvailabilityError, match="available_at"):
+        repo.record(URI, REVISION, published_at=PUBLISHED, first_seen_at=clock.current)
+
+
+@pytest.mark.parametrize(("field", "bad_value"), [
+    ("source_family", "independent-reprint"),
+    ("license_uri", "https://example.org/not-the-licence"),
+    ("attribution", "Unknown publisher"),
+    ("first_seen_at", SEEN + timedelta(days=1)),
+])
+def test_corrupt_provenance_blocks_required_evidence_and_revision_append(
+    archive, field, bad_value,
+):
+    repo, clock = archive
+    first = repo.record(URI, BODY, published_at=PUBLISHED, first_seen_at=SEEN)
+    with repo.catalog.connection() as con:
+        con.execute(f"UPDATE quantos_fomc_statements SET {field} = ?", [bad_value])
+    clock.current += timedelta(days=2)
+    provider = FomcStatementEvidenceProvider(repo, URI, 1)
+    engine = EvidenceEngine((provider,), required_providers=(provider.name,))
+    batch = engine.collect(instrument="TEST", as_of=clock.current, context={})
+    assert not batch.evidence
+    assert len(batch.failures) == 1 and batch.failures[0].required
+    with pytest.raises(SourceAvailabilityError):
+        repo.record(
+            URI, REVISION, published_at=PUBLISHED, first_seen_at=clock.current,
+            supersedes_version_id=first.version_id,
+        )
+    with repo.catalog.connection() as con:
+        assert con.execute("SELECT version_id FROM quantos_fomc_statements").fetchall() == [
+            (first.version_id,),
+        ]
