@@ -156,6 +156,72 @@ def test_capture_availability_preserves_precise_clock(
             assert rows == [{"ts_available": cutoff}]
 
 
+@pytest.mark.parametrize("column", ["book_age_ms", "reference_receive_age_ms"])
+@pytest.mark.parametrize("bad_age", ["-1", "", "NaN", "inf", "2.5", "1.00000000000000001"])
+def test_invalid_receipt_age_blocks_replacement_of_both_sources(tmp_path, column, bad_age):
+    path = tmp_path / "capture.csv"
+    output = tmp_path / "parquet"
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    write_capture(path, 10)
+    before = register_basis_csv(catalog, path, output_dir=output)
+    original = path.read_text()
+    write_capture(path, 20, delay=1000)
+    row = path.read_text().splitlines()[1].split(",")
+    row[CAPTURE_HEADER.split(",").index(column)] = bad_age
+    path.write_text(original + ",".join(row) + "\n")
+
+    # A bad final row must neither look healthy nor publish a truncated first row.
+    with pytest.raises(duckdb.InvalidInputException, match=column):
+        register_basis_csv(catalog, path, output_dir=output)
+
+    reopened = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    assert set(output.glob("*.parquet")) == set(before)
+    assert [reopened.source_parquet_path(s) for s in (BOOK_SOURCE_ID, REFERENCE_SOURCE_ID)] == [
+        str(p) for p in before
+    ]
+
+
+@pytest.mark.parametrize("invalid", ["not-an-age", "9223372036854775808"])
+def test_invalid_first_capture_publishes_nothing(tmp_path, invalid):
+    source = tmp_path / "capture.csv"
+    source.write_text(
+        f"{CAPTURE_HEADER}\n"
+        f"{CAPTURE_MS},X,X,X,10,12,11,1,11,{CAPTURE_MS},0,1,0,{invalid},7\n"
+    )
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    with pytest.raises(duckdb.InvalidInputException, match="reference_receive_age_ms"):
+        register_basis_csv(catalog, source, output_dir=tmp_path / "parquet")
+    assert not list(catalog.list_sources())
+    assert not list(catalog.list_instruments())
+    assert not list((tmp_path / "parquet").glob("*.parquet"))
+
+
+def test_whole_receipt_ages_are_preserved_separately_from_reference_lag(tmp_path):
+    source = tmp_path / "capture.csv"
+    source.write_text(
+        f"{CAPTURE_HEADER}\n"
+        f"{CAPTURE_MS},X,X,X,10,12,11,1,11,{CAPTURE_MS - 800},800,1,5000,15.0,7\n"
+    )
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    register_basis_csv(catalog, source, output_dir=tmp_path / "parquet")
+    cutoff = datetime.fromtimestamp(CAPTURE_MS / 1000, UTC)
+    specs = (
+        SnapshotSourceQuery(BOOK_SOURCE_ID, "ts_event", "instrument_id", ("book_age_ms",)),
+        SnapshotSourceQuery(
+            REFERENCE_SOURCE_ID, "ts_event", "instrument_id",
+            ("reference_receive_age_ms", "reference_lag_ms"),
+        ),
+    )
+    snap = SnapshotBuilder(catalog).build("X.BINANCE", as_of=cutoff, sources=specs)
+    assert snap.values == {
+        "book_age_ms": 5000, "reference_receive_age_ms": 15, "reference_lag_ms": 800,
+    }
+    assert [report.state for report in snap.quality] == [
+        DataQualityState.STALE, DataQualityState.HEALTHY,
+    ]
+    assert [report.freshness_s for report in snap.quality] == [5.0, 0.8]
+
+
 def test_failed_second_export_preserves_both_previous_files(tmp_path):
     path = tmp_path / "capture.csv"
     catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")

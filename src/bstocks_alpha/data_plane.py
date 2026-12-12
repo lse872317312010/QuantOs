@@ -31,7 +31,12 @@ def register_basis_csv(
     *,
     output_dir: str | Path = "data/catalog/bstocks",
 ) -> tuple[Path, Path]:
-    """Split the current paired research CSV into canonical book/reference Parquet sources."""
+    """Split a paired capture into book and reference Parquet sources.
+
+    Receipt ages must be nonnegative whole milliseconds in decimal notation
+    (an all-zero fractional part is allowed). A malformed age aborts both
+    exports and leaves any previously registered pair in place.
+    """
     source = Path(csv_path)
     if not source.exists():
         raise FileNotFoundError(source)
@@ -50,10 +55,22 @@ def register_basis_csv(
             f"COALESCE(CAST(available_timestamp_ms AS BIGINT), {legacy_sample})"
             if "available_timestamp_ms" in columns else legacy_sample
         )
-        csv_types = ""
+        # Inference can erase small fractions, and a direct BIGINT cast rounds them.
+        # Parse the original fields before either half of the pair is published.
+        csv_types = {"book_age_ms": "VARCHAR", "reference_receive_age_ms": "VARCHAR"}
+        con.execute(
+            """
+            CREATE TEMP MACRO receipt_age(raw_ms, field_name) AS
+                COALESCE(
+                    CASE WHEN regexp_full_match(trim(raw_ms), '[+]?[0-9]+([.]0+)?')
+                         THEN TRY_CAST(trim(raw_ms) AS BIGINT) END,
+                    error('invalid receipt age in ' || field_name)
+                )
+            """
+        )
         capture_time = "ts_observed_ms"
         if "observed_at_utc" in columns:
-            csv_types = ", types = {'observed_at_utc': 'VARCHAR'}"
+            csv_types["observed_at_utc"] = "VARCHAR"
             # Keep the original text so a missing timezone cannot be supplied by DuckDB.
             capture_time = """
                 CASE
@@ -67,12 +84,16 @@ def register_basis_csv(
             CREATE TEMP TABLE basis AS
             WITH captures AS (
                 SELECT
-                    *,
+                    * REPLACE (
+                        receipt_age(book_age_ms, 'book_age_ms') AS book_age_ms,
+                        receipt_age(reference_receive_age_ms, 'reference_receive_age_ms')
+                            AS reference_receive_age_ms
+                    ),
                     row_number() OVER () AS capture_sequence,
                     make_timestamptz(observed_timestamp_ms::BIGINT * 1000) AS ts_observed_ms,
                     {available_ms} AS known_ms,
                     {capture_time} AS ts_capture
-                FROM read_csv_auto(?, header = true{csv_types})
+                FROM read_csv_auto(?, header = true, types = ?)
             )
             SELECT
                 *,
@@ -86,7 +107,7 @@ def register_basis_csv(
                 to_timestamp(reference_timestamp_ms / 1000.0) AS ts_reference
             FROM captures
             """,
-            [str(source)],
+            [str(source), csv_types],
         )
         con.execute(
             """
