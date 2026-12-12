@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -109,6 +110,11 @@ def test_transport_evidence_from_local_websocket(tmp_path, monkeypatch, capsys, 
                 subscriptions += 1
                 await ws.send_json({"id": message.json()["id"], "result": None})
                 if subscriptions == 2:
+                    tick = {"stream": "spybusdt@bookTicker",
+                            "data": {"u": 42, "s": "SPYBUSDT", "b": "99", "B": "1",
+                                     "a": "100", "A": "1"}}
+                    await ws.send_json(tick)
+                    await ws.send_json(tick)
                     await ws.ping(b"private-test-payload")
                     if peer_closes:
                         await ws.close()
@@ -145,6 +151,13 @@ def test_transport_evidence_from_local_websocket(tmp_path, monkeypatch, capsys, 
     assert all(datetime.fromisoformat(row["observed_at_utc"]).utcoffset().total_seconds() == 0
                for row in events)
     assert not any("private-test-payload" in line for line in lines)
+    quality, = [line for line in lines if line.startswith("ws_quality=")]
+    row = json.loads(quality.removeprefix("ws_quality="))
+    assert row["book"] == {"accepted": 1, "duplicate": 1}
+    assert row["reference"] == {}
+    cleanup = next(i for i, line in enumerate(lines) if line.startswith("ws_event=cleanup_requested "))
+    assert (lines.index(quality) > cleanup) == peer_closes
+
 
 @pytest.mark.parametrize("failed_phase", ["discovery", "handshake"])
 def test_startup_failure_identifies_stage_without_publishing_quotes(tmp_path, monkeypatch,
@@ -199,7 +212,7 @@ def test_explicit_sdk_proxy_configuration(monkeypatch, origin, expected):
         assert _ws_proxy_from_env() == expected
 
 
-def test_replayed_messages_cannot_replace_or_refresh_live_quotes(tmp_path):
+def test_replayed_messages_cannot_replace_or_refresh_live_quotes(tmp_path, capsys):
     from bstocks_alpha.data_plane import BOOK_SOURCE_ID, REFERENCE_SOURCE_ID, register_basis_csv
     from bstocks_alpha.dataset import append_snapshot_csv
     from quantos.data import AnalyticalCatalog, SnapshotBuilder, SnapshotSourceQuery
@@ -228,6 +241,8 @@ def test_replayed_messages_cannot_replace_or_refresh_live_quotes(tmp_path):
     ref(900, 92, 6000)
     book(42, 91, 6900)
     ref(950, 93, 6900)
+    book(42, 99, 6950)
+    ref(950, 101, 6950)
     book(47, 95, 999)
     ref(970, 94, 999)
     assert sample(7000) == (99, 42, 101, 950, 6000, 6000)
@@ -236,6 +251,14 @@ def test_replayed_messages_cannot_replace_or_refresh_live_quotes(tmp_path):
     assert sample(8000) == (99, 48, 101, 950, 0, 7000)
     ref(8100, 101, 8200)
     assert sample(8200) == (99, 48, 101, 8100, 200, 0)
+    state.report_quality()
+    state.report_quality()
+    line, = capsys.readouterr().out.splitlines()
+    quality = json.loads(line.removeprefix("ws_quality="))
+    assert datetime.fromisoformat(quality.pop("observed_at_utc")).tzinfo == UTC
+    expected = {"accepted": 2, "duplicate": 1, "conflict": 1,
+                "out_of_order": 1, "clock_rollback": 1}
+    assert quality == {"book": expected, "reference": expected}
 
     catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
     register_basis_csv(catalog, source, output_dir=tmp_path / "parquet")
@@ -275,3 +298,39 @@ def test_future_reference_cannot_lock_out_a_valid_followup():
     state.on_reference(SimpleNamespace(s="SPYBUSDT", r=101, t=950), 1000)
     row, = state.observations([instrument()], observed=datetime.fromtimestamp(1, UTC))
     assert (row.reference_price, row.book_age_ms) == (101, 1000)
+
+
+def test_invalid_updates_do_not_poison_order_or_leak_payloads(capsys):
+    state = LiveBasisState()
+    symbol = "SPYBUSDT"
+    state.on_book(SimpleNamespace(s=symbol, b=99, a=100, u=1), 1000)
+    state.on_reference(SimpleNamespace(s=symbol, r=101, t=950), 1000)
+    state.report_quality()
+    capsys.readouterr()
+
+    for bad in ("NaN", "inf", "private-test-payload", 0, -1, True):
+        state.on_book(SimpleNamespace(s=symbol, b=bad, a=101, u=999), 2000)
+        state.on_reference(SimpleNamespace(s=symbol, r=bad, t=1900), 2000)
+    for key in ("abc", 2.1, True, -1):
+        state.on_book(SimpleNamespace(s=symbol, b=99, a=100, u=key), 2000)
+        state.on_reference(SimpleNamespace(s=symbol, r=101, t=key), 2000)
+    state.on_book(SimpleNamespace(s=symbol, b=110, a=90, u=999), 2000)
+    state.on_book(SimpleNamespace(s=symbol, b=99, a=100), 2000)
+    state.on_book(SimpleNamespace(s=symbol, b=99), 2000)
+    state.on_reference(SimpleNamespace(s=symbol, r=101), 2000)
+    state.on_reference(SimpleNamespace(s=symbol, r=101, t=2001), 2000)
+    row, = state.observations([instrument()], observed=datetime.fromtimestamp(2, UTC))
+    assert (row.book_age_ms, row.reference_receive_age_ms) == (1000, 1000)
+
+    state.on_book(SimpleNamespace(s=symbol, b="100", a="101", u="2"), 2100)
+    state.on_reference(SimpleNamespace(s=symbol, r="102", t="1100"), 2100)
+    row, = state.observations([instrument()], observed=datetime.fromtimestamp(2.1, UTC))
+    assert (row.book_update_id, row.reference_price) == (2, 102)
+    state.report_quality()
+    line, = capsys.readouterr().out.splitlines()
+    assert "private-test-payload" not in line and symbol not in line
+    report = json.loads(line.removeprefix("ws_quality="))
+    assert report["book"] == {"accepted": 1, "invalid_value": 11, "missing_update_id": 1,
+                              "missing_field": 1}
+    assert report["reference"] == {"accepted": 1, "invalid_value": 10, "future_timestamp": 1,
+                                   "missing_field": 1}

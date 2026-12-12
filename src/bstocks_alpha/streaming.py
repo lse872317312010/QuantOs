@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
+import math
 import os
 import time
+from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -43,64 +46,112 @@ class _ReferenceState:
     received_timestamp_ms: int
 
 
+def _sequence(value: Any) -> int:
+    """Parse a nonnegative integer without rounding or truncating a key."""
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        return int(value)
+    if type(value) is int and value >= 0:
+        return value
+    raise ValueError("invalid sequence key")
+
+
+def _price(value: Any) -> float:
+    if isinstance(value, bool):
+        raise TypeError("invalid price")
+    price = float(value)
+    if not math.isfinite(price) or price <= 0:
+        raise ValueError("invalid price")
+    return price
+
+
 class LiveBasisState:
     """Pair the latest official bookTicker and referencePrice events per symbol."""
 
     def __init__(self) -> None:
         self._books: dict[str, _BookState] = {}
         self._references: dict[str, _ReferenceState] = {}
+        self._book_counts: Counter[str] = Counter()
+        self._reference_counts: Counter[str] = Counter()
 
     @staticmethod
     def _now_ms() -> int:
         return int(time.time() * 1000)
 
     def on_book(self, data: Any, received_timestamp_ms: int | None = None) -> None:
+        self._book_counts[self._apply_book(data, received_timestamp_ms)] += 1
+
+    def _apply_book(self, data: Any, received_timestamp_ms: int | None) -> str:
+        received = self._now_ms() if received_timestamp_ms is None else received_timestamp_ms
         symbol = getattr(data, "s", None)
         bid = getattr(data, "b", None)
         ask = getattr(data, "a", None)
-        if symbol is None or bid is None or ask is None:
-            return
-
-        key = str(symbol).upper()
-        received = self._now_ms() if received_timestamp_ms is None else received_timestamp_ms
+        if not isinstance(symbol, str) or not symbol.strip() or bid is None or ask is None:
+            return "missing_field"
+        key = symbol.upper()
         update_id = getattr(data, "u", None)
+        try:
+            bid, ask = _price(bid), _price(ask)
+            if update_id is not None:
+                update_id = _sequence(update_id)
+        except (ValueError, TypeError, OverflowError):
+            return "invalid_value"
+        if ask < bid:
+            return "invalid_value"
+
         previous = self._books.get(key)
         if previous is not None:
             if received < previous.received_timestamp_ms:
-                return
-            if previous.update_id is not None and (
-                update_id is None or update_id <= previous.update_id
-            ):
-                return
-        self._books[key] = _BookState(
-            bid=float(bid),
-            ask=float(ask),
-            update_id=update_id,
-            received_timestamp_ms=received,
-        )
+                return "clock_rollback"
+            if previous.update_id is not None:
+                if update_id is None:
+                    return "missing_update_id"
+                if update_id < previous.update_id:
+                    return "out_of_order"
+                if update_id == previous.update_id:
+                    return "duplicate" if (bid, ask) == (previous.bid, previous.ask) else "conflict"
+        self._books[key] = _BookState(bid, ask, update_id, received)
+        return "accepted"
 
     def on_reference(self, data: Any, received_timestamp_ms: int | None = None) -> None:
+        self._reference_counts[self._apply_reference(data, received_timestamp_ms)] += 1
+
+    def _apply_reference(self, data: Any, received_timestamp_ms: int | None) -> str:
+        received = self._now_ms() if received_timestamp_ms is None else received_timestamp_ms
         symbol = getattr(data, "s", None)
         price = getattr(data, "r", None)
-        valid_timestamp_ms = getattr(data, "t", None)
-        if symbol is None or price is None or valid_timestamp_ms is None:
-            return
-
-        key = str(symbol).upper()
-        received = self._now_ms() if received_timestamp_ms is None else received_timestamp_ms
-        valid_at = int(valid_timestamp_ms)
-        previous = self._references.get(key)
+        valid_at = getattr(data, "t", None)
+        if not isinstance(symbol, str) or not symbol.strip() or price is None or valid_at is None:
+            return "missing_field"
+        key = symbol.upper()
+        try:
+            price, valid_at = _price(price), _sequence(valid_at)
+        except (ValueError, TypeError, OverflowError):
+            return "invalid_value"
         if valid_at > received:
+            return "future_timestamp"
+        previous = self._references.get(key)
+        if previous is not None:
+            if received < previous.received_timestamp_ms:
+                return "clock_rollback"
+            if valid_at < previous.valid_timestamp_ms:
+                return "out_of_order"
+            if valid_at == previous.valid_timestamp_ms:
+                return "duplicate" if price == previous.price else "conflict"
+        self._references[key] = _ReferenceState(price, valid_at, received)
+        return "accepted"
+
+    def report_quality(self) -> None:
+        """Emit non-overlapping SDK callback counts without retaining raw events."""
+        if not self._book_counts and not self._reference_counts:
             return
-        if previous is not None and (
-            valid_at <= previous.valid_timestamp_ms or received < previous.received_timestamp_ms
-        ):
-            return
-        self._references[key] = _ReferenceState(
-            price=float(price),
-            valid_timestamp_ms=valid_at,
-            received_timestamp_ms=received,
-        )
+        report = {
+            "observed_at_utc": datetime.now(UTC).isoformat(),
+            "book": self._book_counts,
+            "reference": self._reference_counts,
+        }
+        print("ws_quality=" + json.dumps(report, separators=(",", ":"), sort_keys=True), flush=True)
+        self._book_counts.clear()
+        self._reference_counts.clear()
 
     def observations(
         self,
@@ -277,6 +328,7 @@ async def collect_stream(
                     pass
             if terminal_close.is_set():
                 raise ConnectionError("WebSocket closed during collection")
+            state.report_quality()
             observations = state.observations(instruments)
             append_snapshot_csv(observations, csv_path)
             summary = summarize(observations)
@@ -287,7 +339,10 @@ async def collect_stream(
             )
     finally:
         _transport_event("cleanup_requested", "-")
-        await streams.close_connection(close_session=True)
+        try:
+            await streams.close_connection(close_session=True)
+        finally:
+            state.report_quality()
 
 
 def _parser() -> argparse.ArgumentParser:

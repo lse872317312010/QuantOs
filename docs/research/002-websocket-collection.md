@@ -45,6 +45,29 @@ key refreshes the feed even when the price stays flat. Accurate receiver time ma
 updates ahead of the receiver are discarded until clocks agree. These rules apply within one
 collector run. Existing sampled files retain their recorded values.
 
+## Reading callback counts
+
+Save stdout alongside the CSV. Each nonempty `ws_quality=` JSON line contains the UTC
+report time and counts for `book` and `reference` across all subscribed instruments.
+Add the lines for session totals. A report covers callbacks since the previous report
+(or startup), including unpaired feeds. Sampling flushes the counts before writing the
+CSV. Cleanup flushes any remainder, even on a premature close. Empty intervals emit
+nothing. A log from a collector without this feature has **unknown** rejection counts.
+
+Each SDK callback has one outcome:
+
+- `accepted` replaces the current state for that feed. Multiple updates may precede a sample.
+- `duplicate` repeats a key and its quoted prices. `conflict` changes prices at the same key.
+- `out_of_order` has an older key. `missing_update_id` follows a numbered book without an ID.
+- `clock_rollback` precedes the previous receipt. `future_timestamp` is a reference valid
+  after receipt.
+- `missing_field` lacks a required field. `invalid_value` includes malformed keys, nonpositive
+  or nonfinite prices and crossed books.
+
+Rejected updates preserve both the previous value and receipt time. These counts exclude
+messages lost before the callback or rejected by the SDK. They do not measure network loss.
+Check connection events and sample ages separately. Reports contain no raw messages.
+
 ## Run
 
     bstocks-stream --symbols SPYBUSDT,NVDABUSDT --duration-seconds 600
