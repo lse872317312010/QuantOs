@@ -42,3 +42,16 @@ timestamp,open,high,low,close,target,available_at
 [Backtrader 1.9.78.123](https://pypi.org/project/backtrader/1.9.78.123/)（GPL-3.0-or-later）是本地可选依赖，开发环境同版本用于 CI。保留上游许可与源文件，不维护 fork。使用其 Cerebro、SMA、模拟经纪商、[滑点](https://www.backtrader.com/docu/slippage/slippage/)和 [DrawDown](https://www.backtrader.com/docu/analyzers-reference/)。复用 quantos.time.as_utc。依赖只在运行时由私有适配模块加载。无 API 支出、账户或常驻后端。限制为单次内存装载，升级时在 Python 3.12 与网页运行时复跑 tests/test_backtrader_replay.py 和样例对账。上游已久未更新，需复验兼容性再升级。
 
 现有 bStocks 事件标签不包含账户权益。该补充适配器用于本地 OHLC 对比，保留 [ADR-0001](../decisions/0001-upstream-first.md) 中 NautilusTrader 作为订单簿验证首选。backtesting.py 可接 OHLC，当前无需为同一问题引入第二套成交规则。VectorBT 的批量参数研究不在本次范围。停用时移除可选依赖和入口，原 CSV 和 JSON 仍可读。
+
+## 成本对比
+
+验收问题是：同一份历史数据、同一策略和相同仓位下，若费用和滑点变高，期末权益、回撤和成交会怎样变化？三组都应与单独运行完全一致，包括基准、末行意图及拒绝成交。默认的单次回测及导出格式保持不变。
+
+```bash
+quantos-backtest --input examples/backtrader_demo.csv --output costs.json --compare-costs --fee-bps 5 --slip-bps 2
+```
+
+- 固定一份输入、UTC 时点校验、策略、初始资金和数量。单边费率和单边滑点同时按 0、1、2 倍设置。三个场景都由 Backtrader 独立重放策略和等量买入持有。两项同时为零时三档相同。倍率是探索假设，不代表实际费率。
+- 输出 quantos.costs.v1，settings 记录原参数，cases 按 zero、configured、double 排列。每个场景包含实际费率和滑点，成功时附完整单次报告，失败时保留错误和参数，不补造收益。超出 1000 bp 不截断。条件相同且输入不变时，成功报告应逐字段等于单独回测。
+- 全部成功为 complete，退出码 0。部分或全部场景失败为 partial / failed，仍写入报告并返回退出码 1。输入无效、运行环境不可用或目标已存在时命令报错并返回 2，不覆盖原文件。请保留每次尝试的文件和日志。
+- 历史对比不选择最优配置，不改变模型、风险门槛或正式登记。零成本仅指关闭手续费和模拟滑点，不能消除原始价格中包含的成本。
