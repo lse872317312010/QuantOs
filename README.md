@@ -110,6 +110,15 @@ The existing bStocks evidence providers expose paired quotes and time-stamped re
 These are implemented research capabilities, not evidence of a continuously deployed service or
 validated investment performance. See the acceptance gates in `ROADMAP.md`.
 
+### Backtrader · 本地策略回测
+
+单标的 OHLC 历史探索。比较双均线或 CSV 中自定义持仓与买入持有，输出含费用、滑点、回撤和未成交信号的完整账目。仅模拟，不访问交易账户。
+
+    python -m pip install -e '.[backtest]'
+    quantos-backtest --input examples/backtrader_demo.csv --output sma.json
+
+参阅[样例、时间格式与验证边界](docs/research/013-backtrader.md)。双均线可调整短期、长期窗口。自定义信号用 `--strategy target`。
+
 ### Quick research run
 
     python -m venv .venv

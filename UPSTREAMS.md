@@ -16,6 +16,7 @@ rather than reimplement generic infrastructure.
 | Interactive data exploration | DuckDB SQL over local files; OpenBB for a future interactive workspace | Use the existing SQL engine today. Integrate a viewer only when the review workflow requires it |
 | Probability scoring | scikit-learn metrics | Use standard scores when mature labels are available. QuantOs owns label eligibility, benchmarks and evidence links |
 | Portfolio analysis / walk-forward CV | skfolio | Direct use where applicable |
+| Single-instrument OHLC replay | [Backtrader 1.9.78.123](docs/research/013-backtrader.md) | Optional offline analysis with executable CLI and benchmark |
 | Fast research/backtest exploration | VectorBT | Optional research tool |
 | Event-driven execution validation | NautilusTrader | Optional downstream validation only |
 | Execution-pattern reference | Hummingbot | Reference/reuse only if action adapters are added |
