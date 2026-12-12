@@ -2,7 +2,7 @@
 
 ## 项目宪法与开发入口
 
-[CONSTITUTION.md](CONSTITUTION.md) 是仓库内部最高项目规范；分支提案须经所有者明确批准并合并默认分支才生效。开发前阅读 [AGENTS.md](AGENTS.md) 与 [CONTRIBUTING.md](CONTRIBUTING.md)，按 [ROADMAP.md](ROADMAP.md) 的验收顺序推进。
+[CONSTITUTION.md](CONSTITUTION.md) 是仓库内部最高项目规范。修宪提案按主线现行 C15 审核，合入默认分支后生效。开发前阅读 [AGENTS.md](AGENTS.md) 与 [CONTRIBUTING.md](CONTRIBUTING.md)，按 [ROADMAP.md](ROADMAP.md) 的验收顺序推进。
 
 主线是 **证据 → 可证伪假设 → 事前预测 → 验证 → 案例记忆 → 人工判断**。不重造通用基础设施，不默认自动交易，不将 CI 通过或历史曲线视为稳定收益证明。宪法和 PR 模板不等于已经启用 GitHub 服务端保护，也不代表实时服务已经运行。
 
