@@ -117,6 +117,17 @@ and the historical reports that reference them.
 Missing observations never become synthetic values. A downstream decision layer should reduce
 confidence or block a conclusion when critical sources are stale or unavailable.
 
+If DuckDB reports a Parquet I/O or decoding failure during schema inspection or row retrieval,
+the affected source is `UNAVAILABLE`. Its fields are omitted from the snapshot. Healthy sources
+remain visible, and the configured data-quality veto still blocks the decision. The journal
+records the source and failed operation without copying the filesystem path into the issue.
+Restoring a readable file permits a new assessment without revising earlier journal entries.
+
+[Offline regression](../../tests/test_p0_catalog_missing_fields.py) covers a damaged event page
+with readable schema, damaged footer metadata and a truncated file. A successful read does not
+verify unrequested columns or detect every change to otherwise readable data. Unclassified
+engine failures and interruptions still propagate.
+
 ## Multi-source snapshots
 
 `SnapshotBuilder` combines the most recent valid row from each configured source at the same
