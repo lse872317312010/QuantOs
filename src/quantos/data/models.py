@@ -7,12 +7,23 @@ NautilusTrader.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
 from quantos.time import as_utc
+
+
+def _finite_number(value: float) -> bool:
+    # bool is numeric in Python. A flag is not a measured interval or fraction.
+    if isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except (TypeError, OverflowError):
+        return False
 
 
 class MarketEventType(StrEnum):
@@ -67,8 +78,10 @@ class DataSource:
     def __post_init__(self) -> None:
         if not self.source_id or not self.provider or not self.dataset:
             raise ValueError("source_id, provider and dataset are required")
-        if self.expected_interval_s is not None and self.expected_interval_s <= 0:
-            raise ValueError("expected_interval_s must be positive")
+        if self.expected_interval_s is not None and (
+            not _finite_number(self.expected_interval_s) or self.expected_interval_s <= 0
+        ):
+            raise ValueError("expected_interval_s must be positive and finite")
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,9 +128,13 @@ class DataQualityReport:
             object.__setattr__(self, "last_event_at", as_utc(self.last_event_at))
             if self.last_event_at > self.as_of:
                 raise ValueError("last event is newer than the quality report")
-        if self.freshness_s is not None and self.freshness_s < 0:
-            raise ValueError("freshness_s must be non-negative")
-        if self.completeness is not None and not 0.0 <= self.completeness <= 1.0:
+        if self.freshness_s is not None and (
+            not _finite_number(self.freshness_s) or self.freshness_s < 0
+        ):
+            raise ValueError("freshness_s must be non-negative and finite")
+        if self.completeness is not None and (
+            not _finite_number(self.completeness) or not 0.0 <= self.completeness <= 1.0
+        ):
             raise ValueError("completeness must be between 0 and 1")
 
 

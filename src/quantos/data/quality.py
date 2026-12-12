@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 from datetime import datetime
+from numbers import Integral
 
 from quantos.time import as_utc
 
-from .models import DataQualityReport, DataQualityState, DataSource
+from .models import DataQualityReport, DataQualityState, DataSource, _finite_number
+
+
+def _check_count(name: str, count: int) -> None:
+    if isinstance(count, bool) or not isinstance(count, Integral) or count < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
 
 
 def assess_data_quality(
@@ -22,16 +28,15 @@ def assess_data_quality(
     as_of = as_utc(as_of)
     if last_event_at is not None:
         last_event_at = as_utc(last_event_at)
-    if observed_count < 0:
-        raise ValueError("observed_count must be non-negative")
-    if expected_count is not None and expected_count < 0:
-        raise ValueError("expected_count must be non-negative")
-    if stale_after_intervals <= 0:
-        raise ValueError("stale_after_intervals must be positive")
+    _check_count("observed_count", observed_count)
+    if expected_count is not None:
+        _check_count("expected_count", expected_count)
+    if not _finite_number(stale_after_intervals) or stale_after_intervals <= 0:
+        raise ValueError("stale_after_intervals must be positive and finite")
 
     completeness = None
     if expected_count is not None:
-        completeness = 1.0 if expected_count == 0 else min(1.0, observed_count / expected_count)
+        completeness = 1.0 if observed_count >= expected_count else observed_count / expected_count
 
     if last_event_at is None:
         return DataQualityReport(
@@ -55,6 +60,8 @@ def assess_data_quality(
     stale_limit = None
     if source.expected_interval_s is not None:
         stale_limit = source.expected_interval_s * stale_after_intervals
+        if not _finite_number(stale_limit) or stale_limit <= 0:
+            raise ValueError("stale limit must be positive and finite")
 
     if stale_limit is not None and freshness_s > stale_limit:
         state = DataQualityState.STALE

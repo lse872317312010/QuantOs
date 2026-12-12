@@ -131,6 +131,20 @@ def test_non_numeric_or_unbounded_freshness_is_never_a_valid_report(bad):
         DataQualityReport("demo", NOW, DataQualityState.HEALTHY, bad, 1.0)
 
 
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), False])
+def test_invalid_completeness_cannot_enter_a_quality_report(bad):
+    with pytest.raises(ValueError, match="completeness"):
+        DataQualityReport("demo", NOW, DataQualityState.HEALTHY, 0.0, bad)
+
+
+def test_positive_intervals_cannot_underflow_to_zero():
+    source = DataSource("demo", "fixture", "book", "test", expected_interval_s=1e-300)
+    with pytest.raises(ValueError, match="stale limit"):
+        assess_data_quality(
+            source, as_of=NOW, last_event_at=NOW, observed_count=1, stale_after_intervals=1e-100,
+        )
+
+
 def test_valid_boundary_and_zero_expected_count_keep_their_meaning():
     source = DataSource("demo", "fixture", "book", "test", expected_interval_s=0.5)
     report = assess_data_quality(
