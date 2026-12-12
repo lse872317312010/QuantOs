@@ -301,3 +301,100 @@ def test_import_during_multi_source_read_is_visible_only_on_next_report(tmp_path
     else:
         assert [row.freshness_s for row in catalog_health(catalog, as_of=cutoff)] == [3, 3]
         assert [row.freshness_s for row in catalog_health(catalog, as_of=cutoff)] == [2, 2]
+
+
+@pytest.mark.parametrize("side", [0, 1], ids=["book", "reference"])
+@pytest.mark.parametrize("damage", ["wrong-pair", "truncated"])
+def test_retry_rejects_mismatched_parquet_and_keeps_active_pair(tmp_path, side, damage):
+    path = tmp_path / "capture.csv"
+    output = tmp_path / "parquet"
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    write_capture(path, 10)
+    first = register_basis_csv(catalog, path, output_dir=output)
+    write_capture(path, 30)
+    active = register_basis_csv(catalog, path, output_dir=output)
+
+    # A different, readable file can carry the same clocks and pass freshness checks.
+    wrong = active[side].read_bytes()
+    first[side].write_bytes(wrong if damage == "wrong-pair" else wrong[:-8])
+    before = {p: p.read_bytes() for p in output.iterdir()}
+    write_capture(path, 10)
+    with pytest.raises(ValueError, match="SHA-256"):
+        register_basis_csv(catalog, path, output_dir=output)
+
+    reopened = AnalyticalCatalog(catalog.path)
+    assert [reopened.source_parquet_path(s) for s in (BOOK_SOURCE_ID, REFERENCE_SOURCE_ID)] == [
+        str(p.resolve()) for p in active
+    ]
+    assert {p: p.read_bytes() for p in output.iterdir()} == before
+
+    def read_pair():
+        return SnapshotBuilder(reopened).build(
+            "X.BINANCE",
+            as_of=datetime.fromtimestamp(CAPTURE_MS / 1000, UTC),
+            sources=(
+                SnapshotSourceQuery(BOOK_SOURCE_ID, "ts_event", "instrument_id", ("bid",)),
+                SnapshotSourceQuery(
+                    REFERENCE_SOURCE_ID, "ts_event", "instrument_id", ("reference_price",)
+                ),
+            ),
+        ).values
+
+    assert read_pair() == {"bid": 30, "reference_price": 31}
+    # Recover in a fresh directory, leaving conflicting bytes available for inspection.
+    rebuilt = register_basis_csv(reopened, path, output_dir=tmp_path / "recovered")
+    assert [p.name for p in rebuilt] == [p.name for p in first]
+    assert read_pair() == {"bid": 10, "reference_price": 11}
+    assert {p: p.read_bytes() for p in output.iterdir()} == before
+
+
+@pytest.mark.parametrize("arrival", ["identical", "conflict", "link-failure"])
+def test_publication_never_replaces_a_competing_reference(tmp_path, monkeypatch, arrival):
+    path = tmp_path / "capture.csv"
+    write_capture(path, 10)
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    output = tmp_path / "parquet"
+    link = Path.hardlink_to
+    competing = tmp_path / "competing.parquet"
+
+    def race(destination, staged):
+        if staged.name == "reference.parquet":
+            if arrival == "link-failure":
+                raise PermissionError("hard links disabled")
+            competing.write_bytes(staged.read_bytes() if arrival == "identical" else b"other")
+            link(destination, competing)
+        link(destination, staged)
+
+    monkeypatch.setattr(Path, "hardlink_to", race)
+    if arrival == "identical":
+        _, reference = register_basis_csv(catalog, path, output_dir=output)
+        assert reference.samefile(competing)
+        assert catalog.source_parquet_path(REFERENCE_SOURCE_ID) == str(reference.resolve())
+    else:
+        error = PermissionError if arrival == "link-failure" else ValueError
+        with pytest.raises(error):
+            register_basis_csv(catalog, path, output_dir=output)
+        assert not catalog.list_sources()
+        assert not catalog.list_instruments()
+        if arrival == "conflict":
+            reference, = output.glob("reference-*.parquet")
+            assert reference.samefile(competing)
+            assert reference.read_bytes() == b"other"
+
+
+def test_same_bytes_through_symlink_are_not_a_stable_artifact(tmp_path):
+    path = tmp_path / "capture.csv"
+    write_capture(path, 10)
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    book, _ = register_basis_csv(catalog, path, output_dir=tmp_path / "original")
+    output = tmp_path / "retry"
+    output.mkdir()
+    alias = output / book.name
+    try:
+        alias.symlink_to(book)
+    except (NotImplementedError, PermissionError):
+        pytest.skip("symlink creation unavailable")
+    with pytest.raises(ValueError, match="regular Parquet file"):
+        register_basis_csv(catalog, path, output_dir=output)
+    assert alias.is_symlink()
+    assert catalog.source_parquet_path(BOOK_SOURCE_ID) == str(book.resolve())
