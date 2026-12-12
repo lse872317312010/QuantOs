@@ -5,7 +5,7 @@ import hashlib
 import io
 import math
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 
 from quantos.time import as_utc
@@ -115,30 +115,67 @@ def _bars(raw: bytes, config: Settings) -> tuple[list[Bar], bool]:
     return bars, "available_at" in fields
 
 
-def replay(raw: bytes, settings: Settings = Settings()) -> dict:
-    """Run both portfolios on the very same input. No filesystem or network I/O."""
+def _prepare(raw: bytes, settings: Settings) -> tuple[list[Bar], dict]:
     try:
         bars, checked = _bars(raw, settings)
     except (UnicodeError, csv.Error) as exc:
         raise ValueError("请使用 UTF-8 编码的逗号分隔 CSV") from exc
     try:
-        from ._backtrader import ENGINE_VERSION, simulate
+        from ._backtrader import ENGINE_VERSION
     except ModuleNotFoundError as exc:
         if exc.name != "backtrader":
             raise
         raise RuntimeError("请先安装回测依赖 pip install -e '.[backtest]'") from exc
-    return {
-        "schema": "quantos.ohlc.v1",
+    return bars, {
         "mode": "historical_exploration",
         "adapter_version": "1.0.0",
         "engine": "backtrader",
         "engine_version": ENGINE_VERSION,
         "input_sha256": hashlib.sha256(raw).hexdigest(),
-        "settings": asdict(settings),
         "availability": "checked" if checked else "assumed_before_next_open",
         "execution": "next_open_fixed_adverse_slippage",
         "terminal": "mark_to_last_close",
+    }
+
+
+def _run(bars: list[Bar], metadata: dict, settings: Settings) -> dict:
+    from ._backtrader import simulate
+
+    return {
+        "schema": "quantos.ohlc.v1",
+        **metadata,
+        "settings": asdict(settings),
         "timestamps": [bar.timestamp.isoformat() for bar in bars],
         "strategy": simulate(bars, settings, settings.strategy),
         "benchmark": simulate(bars, settings, "hold"),
+    }
+
+
+def replay(raw: bytes, settings: Settings = Settings()) -> dict:
+    """Run both portfolios on the very same input. No filesystem or network I/O."""
+    bars, metadata = _prepare(raw, settings)
+    return _run(bars, metadata, settings)
+
+
+def compare_costs(raw: bytes, settings: Settings = Settings()) -> dict:
+    """Freeze one validated input. Keep rejected scenarios visible alongside successful runs."""
+    bars, metadata = _prepare(raw, settings)
+    cases = []
+    for name, factor in (("zero", 0), ("configured", 1), ("double", 2)):
+        fees = {"fee_bps": settings.fee_bps * factor, "slip_bps": settings.slip_bps * factor}
+        case = {"id": name, "multiplier": factor, **fees}
+        try:
+            config = replace(settings, **fees)
+            report = _run(bars, metadata, config)
+        except ValueError as exc:
+            cases.append({**case, "status": "failed", "error": str(exc)})
+        else:
+            cases.append({**case, "status": "complete", "report": report})
+    statuses = {case["status"] for case in cases}
+    return {
+        "schema": "quantos.costs.v1",
+        **metadata,
+        "settings": asdict(settings),
+        "status": statuses.pop() if len(statuses) == 1 else "partial",
+        "cases": cases,
     }
