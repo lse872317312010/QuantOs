@@ -97,6 +97,17 @@ class StatementVersion:
     def __post_init__(self) -> None:
         if sha256(self.raw_body).hexdigest() != self.version_id:
             raise SourceAvailabilityError("statement body SHA-256 mismatch")
+        if (self.source_family, self.license_uri, self.attribution) != (
+            SOURCE_FAMILY, LICENSE_URI, ATTRIBUTION,
+        ):
+            raise SourceAvailabilityError("statement source metadata mismatch")
+        published = as_utc(self.published_at)
+        seen = as_utc(self.first_seen_at)
+        recorded = as_utc(self.recorded_at)
+        if recorded < seen:
+            raise SourceAvailabilityError("statement recorded_at precedes first_seen_at")
+        if as_utc(self.available_at) != max(published, seen, recorded):
+            raise SourceAvailabilityError("statement available_at mismatch")
 
     def paragraph(self, number: int) -> str:
         if self.extraction_version != EXTRACTION_VERSION:
@@ -162,15 +173,16 @@ class FomcArchive:
             if previous is not None:
                 return StatementVersion(*previous)
 
-            head = con.execute(
+            head_row = con.execute(
                 """
-                SELECT version_id, revision, first_seen_at, available_at
+                SELECT *
                 FROM quantos_fomc_statements WHERE canonical_uri = ?
                 ORDER BY revision DESC LIMIT 1
                 """,
                 [canonical_uri],
             ).fetchone()
-            if supersedes_version_id != (head[0] if head else None):
+            head = StatementVersion(*head_row) if head_row is not None else None
+            if supersedes_version_id != (head.version_id if head else None):
                 raise ValueError("revision must reference the current statement version")
 
             _paragraphs(body)
@@ -178,10 +190,10 @@ class FomcArchive:
             if first_seen_at > recorded_at:
                 raise ValueError("recorded_at cannot precede first_seen_at")
             available_at = max(published_at, first_seen_at, recorded_at)
-            if head and (first_seen_at < head[2] or available_at < head[3]):
+            if head and (first_seen_at < head.first_seen_at or available_at < head.available_at):
                 raise ValueError("revision clocks cannot move backwards")
             values = (
-                canonical_uri, digest, supersedes_version_id, head[1] + 1 if head else 1,
+                canonical_uri, digest, supersedes_version_id, head.revision + 1 if head else 1,
                 published_at, first_seen_at, recorded_at, available_at, EXTRACTION_VERSION,
                 body, SOURCE_FAMILY, LICENSE_URI, ATTRIBUTION,
             )
@@ -198,15 +210,20 @@ class FomcArchive:
     ) -> StatementVersion:
         """Resolve the latest known version or the exact version cited by evidence."""
         _require_uri(canonical_uri)
+        cutoff = as_utc(cutoff)
+        # Select a candidate if either clock says it is due. StatementVersion
+        # must verify both agree before returning any bytes. Filtering solely on
+        # stored available_at can silently revive a superseded version.
         with self.catalog.connection() as con:
             row = con.execute(
                 """
                 SELECT * FROM quantos_fomc_statements
-                WHERE canonical_uri = ? AND available_at <= ?
+                WHERE canonical_uri = ?
+                  AND (available_at <= ? OR greatest(published_at, first_seen_at, recorded_at) <= ?)
                   AND (? IS NULL OR version_id = ?)
                 ORDER BY revision DESC LIMIT 1
                 """,
-                [canonical_uri, as_utc(cutoff), version_id, version_id],
+                [canonical_uri, cutoff, cutoff, version_id, version_id],
             ).fetchone()
         if row is None:
             raise SourceAvailabilityError("no matching FOMC statement version available at cutoff")
