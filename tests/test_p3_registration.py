@@ -309,7 +309,7 @@ def test_registration_rejects_old_revision_review_and_backward_clock(
 
 def test_sqlite_backup_restores_only_committed_chain(journal, args, demo, monkeypatch, tmp_path):
     """A backup made inside an in-flight write must not expose that pending event."""
-    plan, item, review = args
+    plan, item, _ = args
     monkeypatch.setattr(reg, "_now", lambda: demo.AT)
     first = journal.register(*args)
     withdrawn = journal.withdraw(first.forecast_id, reviewer="fixture", reason="withdraw")
@@ -327,6 +327,8 @@ def test_sqlite_backup_restores_only_committed_chain(journal, args, demo, monkey
 
     def backup_before_commit(db, entry):
         result = insert(db, entry)
+        assert db.in_transaction
+        assert db.execute("SELECT COUNT(*) FROM forecast_events").fetchone() == (3,)
         with (
             closing(sqlite3.connect(journal.path.as_uri() + "?mode=ro", uri=True)) as source,
             closing(sqlite3.connect(backup_path)) as destination,
@@ -346,9 +348,13 @@ def test_sqlite_backup_restores_only_committed_chain(journal, args, demo, monkey
         with pytest.raises(sqlite3.IntegrityError, match="append-only"):
             db.execute("DELETE FROM forecast_events")
         db.rollback()
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            db.execute("UPDATE forecast_events SET payload = '{}'")
+        db.rollback()
     assert restored.register(*args) == first
     assert restored.withdraw(first.forecast_id, reviewer="fixture", reason="withdraw") == withdrawn
     assert restored.register(revised, item, decision) == second
     assert restored.entries("demo") == journal.entries("demo")
-    restored.withdraw(second.forecast_id, reviewer="fixture", reason="restore-only")
+    receipt = restored.withdraw(second.forecast_id, reviewer="fixture", reason="restore-only")
+    assert reg.ForecastJournal(backup_path).entries("demo") == (first, withdrawn, second, receipt)
     assert journal.entries("demo") == (first, withdrawn, second)
