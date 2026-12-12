@@ -17,7 +17,6 @@ from datetime import date, datetime
 from threading import Barrier
 
 import pytest
-
 from test_learning import forecast
 
 SCHEMA = """
