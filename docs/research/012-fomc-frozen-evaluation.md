@@ -64,3 +64,5 @@ pytest -q tests/test_p2_dissent_evaluation.py tests/test_p2_dissent.py tests/tes
 [复验程序](../../tools/evaluate_p2_dissent.py)复用原有 FomcArchive、fomc-html-paragraph-v1、FomcStatementEvidenceProvider 和 [原检索函数](../../tools/probe_p2_dissent.py)。上次程序绑定单份开发声明的 URI，故此次按各自规范 URI 读取，不替换原 URI。每份最多 8 KiB、16 段。每次在独立临时库写入，先验证提前 1 微秒不可见，再于精确边界检索并核对版本和段落回链。重新打开归档重建全部 21 条记录，逐条一致。重复运行会产生新的读入和写入时刻，段落 ID、判定和计数应保持一致。
 
 [合成测试](../../tests/test_p2_dissent_evaluation.py)覆盖材料缺失、正文替换、版本变化、超限、重复、遗漏、夏冬两种时差、零分母和跨文档同段号。任一指定输入缺失或校验失败均中止整批评分。不写 P1 数据，不改变 P2 验收标准。无新增依赖、后台、账户、付费接口或部署权限，停用脚本即可回退。下一步应先独立复核标注，再评估多方案表示与句内定位，保留本次失败记录。
+
+后续[逐人核对表决标注](013-fomc-vote-audit.md)记录了同源网页和 PDF 的比对结果。复查时已知原标注，独立盲标仍待完成。
