@@ -1,0 +1,319 @@
+"""Opt-in, offline P3 registration rehearsal. No production writer is connected."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from dataclasses import asdict, dataclass, replace
+from datetime import UTC, date, datetime, timedelta
+from hashlib import sha256
+from pathlib import Path
+
+from quantos.contracts import DecisionCandidate, DecisionState, RiskAssessment
+from quantos.learning import ForecastRegistration, HypothesisSpec
+from quantos.time import as_utc
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _required(*values: str) -> None:
+    if not all(isinstance(v, str) and v and v.strip() == v for v in values):
+        raise ValueError("nonempty text without surrounding whitespace required")
+
+
+def _iso(value: date) -> str:
+    if not isinstance(value, date):
+        raise TypeError("unsupported journal value")
+    return value.isoformat()
+
+
+def _encode(value: object) -> str:
+    return json.dumps(value, sort_keys=True, allow_nan=False, default=_iso, separators=(",", ":"))
+
+
+def _digest(value: str) -> str:
+    return sha256(value.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class ForecastDraft:
+    """Use the hypothesis's provisional time only to bound the reviewed inputs."""
+
+    forecast_id: str
+    hypothesis: HypothesisSpec
+    event_definition: str
+    probability: float
+    input_version: str
+    rule_version: str
+    model_version: str
+    prompt_version: str
+    supersedes: str | None = None
+
+    def _proposal(self, candidate: DecisionCandidate) -> dict:
+        _required(
+            self.forecast_id,
+            self.hypothesis.hypothesis_id,
+            self.event_definition,
+            self.input_version,
+            self.rule_version,
+            self.model_version,
+            self.prompt_version,
+        )
+        if self.supersedes is not None:
+            _required(self.supersedes)
+        if type(self.probability) not in (int, float) or not 0 <= self.probability <= 1:
+            raise ValueError("invalid probability")
+        if (
+            candidate.state is not DecisionState.CANDIDATE
+            or not isinstance(candidate.risk, RiskAssessment)
+            or candidate.risk.blockers
+            or self.hypothesis.instruments != (candidate.instrument,)
+        ):
+            raise ValueError("blocked or mismatched candidate")
+        if candidate.as_of > self.hypothesis.registered_at:
+            raise ValueError("draft predates its candidate")
+        # Match frozen provenance, never a summary, confidence or directional score.
+        for link in self.hypothesis.evidence:
+            matches = [
+                e for e in candidate.evidence if e.metadata.get("evidence_id") == link.evidence_id
+            ]
+            if len(matches) != 1:
+                raise ValueError("missing or ambiguous citation")
+            item = matches[0]
+            if (
+                link.available_at > candidate.as_of
+                or item.available_at != link.available_at
+                or item.observed_at != link.published_at
+                or item.metadata.get("version_id") != link.content_sha256
+                or item.metadata.get("source_family") != link.source_family
+                or item.metadata.get("canonical_uri") != link.source_uri
+                or item.metadata.get("first_seen_at") != link.first_seen_at.isoformat()
+                or item.metadata.get("recorded_at") != link.recorded_at.isoformat()
+            ):
+                raise ValueError("citation provenance mismatch")
+        proposal = asdict(self)
+        proposal["draft_at"] = proposal["hypothesis"].pop("registered_at")
+        # Bind the entire reviewed snapshot without storing free-form source text twice.
+        proposal["candidate_sha256"] = _digest(_encode(asdict(candidate)))
+        proposal["as_of"] = candidate.as_of
+        return proposal
+
+    def fingerprint(self, candidate: DecisionCandidate) -> str:
+        return _digest(_encode(self._proposal(candidate)))
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewReceipt:
+    """Record an external decision. The caller is responsible for authenticating the reviewer."""
+
+    reviewer: str
+    reviewed_at: datetime
+    proposal_sha256: str
+    approved: bool
+
+    def __post_init__(self) -> None:
+        _required(self.reviewer, self.proposal_sha256)
+        object.__setattr__(self, "reviewed_at", as_utc(self.reviewed_at))
+
+
+@dataclass(frozen=True, slots=True)
+class JournalEntry:
+    forecast_id: str
+    kind: str
+    hypothesis_id: str
+    version: int
+    recorded_at: datetime
+    target_end: datetime
+    payload: str
+
+    @property
+    def digest(self) -> str:
+        return _digest(_encode(asdict(self)))
+
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS forecast_events (
+    forecast_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('register', 'withdraw')),
+    hypothesis_id TEXT NOT NULL,
+    version INTEGER NOT NULL CHECK (version > 0),
+    recorded_at TEXT NOT NULL,
+    target_end TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    sequence INTEGER PRIMARY KEY,
+    UNIQUE (forecast_id, kind),
+    UNIQUE (hypothesis_id, version, kind)
+);
+CREATE TRIGGER IF NOT EXISTS prevent_event_change BEFORE UPDATE ON forecast_events
+BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+CREATE TRIGGER IF NOT EXISTS prevent_event_delete BEFORE DELETE ON forecast_events
+BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+"""
+
+
+@contextmanager
+def _open(path: Path, *, create: bool = False) -> Iterator[sqlite3.Connection]:
+    uri = path.as_uri() + ("?mode=rwc" if create else "?mode=rw")
+    with closing(sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)) as db:
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("PRAGMA recursive_triggers=ON")
+        yield db
+
+
+def _read(row: tuple) -> JournalEntry:
+    fid, kind, hid, version, at, target, payload, digest, _ = row
+    entry = JournalEntry(
+        fid,
+        kind,
+        hid,
+        version,
+        as_utc(datetime.fromisoformat(at)),
+        as_utc(datetime.fromisoformat(target)),
+        payload,
+    )
+    if entry.digest != digest:
+        raise ValueError("registration digest mismatch")
+    return entry
+
+
+def _insert(db: sqlite3.Connection, entry: JournalEntry) -> JournalEntry:
+    latest = db.execute("SELECT * FROM forecast_events ORDER BY sequence DESC LIMIT 1").fetchone()
+    if latest and _read(latest).recorded_at > entry.recorded_at:
+        raise ValueError("registration clock moved backwards")
+    db.execute(
+        "INSERT INTO forecast_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+        (
+            entry.forecast_id,
+            entry.kind,
+            entry.hypothesis_id,
+            entry.version,
+            entry.recorded_at.isoformat(),
+            entry.target_end.isoformat(),
+            entry.payload,
+            entry.digest,
+        ),
+    )
+    return entry
+
+
+class ForecastJournal:
+    """Single local authority for a rehearsal. Opening a missing file never creates it."""
+
+    def __init__(self, path: Path):
+        self.path = path.resolve()
+
+    @classmethod
+    def create(cls, path: Path) -> ForecastJournal:
+        result = cls(path)
+        # Exclusive creation prevents accidentally adopting an unrelated database.
+        result.path.touch(mode=0o600, exist_ok=False)
+        with _open(result.path, create=True) as db:
+            db.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA + "\nCOMMIT;")
+        return result
+
+    def entries(self, hypothesis_id: str) -> tuple[JournalEntry, ...]:
+        _required(hypothesis_id)
+        with _open(self.path) as db:
+            rows = db.execute(
+                "SELECT * FROM forecast_events WHERE hypothesis_id=? ORDER BY sequence",
+                (hypothesis_id,),
+            )
+            return tuple(_read(row) for row in rows)
+
+    def register(
+        self,
+        draft: ForecastDraft,
+        candidate: DecisionCandidate,
+        review: ReviewReceipt,
+    ) -> JournalEntry:
+        proposal = draft._proposal(candidate)
+        if (
+            not isinstance(review, ReviewReceipt)
+            or review.approved is not True
+            or review.reviewed_at < draft.hypothesis.registered_at
+            or review.proposal_sha256 != _digest(_encode(proposal))
+        ):
+            raise ValueError("approved review does not match the draft")
+        payload = _encode({"proposal": proposal, "review": asdict(review)})
+        with _open(self.path) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT * FROM forecast_events WHERE forecast_id=? AND kind='register'",
+                (draft.forecast_id,),
+            ).fetchone()
+            if row:
+                existing = _read(row)
+                if existing.payload != payload:
+                    raise ValueError("forecast identifier conflict")
+                return existing
+
+            h = draft.hypothesis
+            row = db.execute(
+                "SELECT * FROM forecast_events WHERE hypothesis_id=? AND kind='register' "
+                "ORDER BY version DESC LIMIT 1",
+                (h.hypothesis_id,),
+            ).fetchone()
+            head = _read(row) if row else None
+            if (h.version, draft.supersedes) != (
+                (head.version + 1, head.forecast_id) if head else (1, None)
+            ):
+                raise ValueError("stale predecessor or version conflict")
+            now = _now()
+            if review.reviewed_at > now or (head and head.recorded_at > review.reviewed_at):
+                raise ValueError("future or stale review")
+            # Both actual registrations are stamped inside the write transaction.
+            hypothesis = replace(h, registered_at=now)
+            target = (
+                h.session_horizon.target_after(now)
+                if h.session_horizon
+                else now + timedelta(seconds=h.horizon_seconds)
+            )
+            forecast = ForecastRegistration(
+                draft.forecast_id,
+                hypothesis,
+                now,
+                target,
+                draft.event_definition,
+                draft.probability,
+            )
+            return _insert(
+                db,
+                JournalEntry(
+                    forecast.forecast_id,
+                    "register",
+                    h.hypothesis_id,
+                    h.version,
+                    forecast.registered_at,
+                    forecast.target_end,
+                    payload,
+                ),
+            )
+
+    def withdraw(self, forecast_id: str, *, reviewer: str, reason: str) -> JournalEntry:
+        _required(forecast_id, reviewer, reason)
+        with _open(self.path) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            events = {
+                row[1]: _read(row)
+                for row in db.execute(
+                    "SELECT * FROM forecast_events WHERE forecast_id=?",
+                    (forecast_id,),
+                )
+            }
+            if "register" not in events:
+                raise ValueError("unknown forecast")
+            original = events["register"]
+            payload = _encode({"reviewer": reviewer, "reason": reason, "original": original.digest})
+            if "withdraw" in events:
+                if events["withdraw"].payload != payload:
+                    raise ValueError("withdrawal conflict")
+                return events["withdraw"]
+            now = _now()
+            if now < original.recorded_at:
+                raise ValueError("withdrawal predates registration")
+            return _insert(db, replace(original, kind="withdraw", recorded_at=now, payload=payload))
