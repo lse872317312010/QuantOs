@@ -96,10 +96,20 @@ Use the paths printed by the command or look them up by source ID.
 
 Snapshots and health reports read the source registrations for the entire report in one
 query. A concurrent re-import becomes visible to the next report. A failed import leaves
-the earlier registered pair readable, including after reopening the catalog. Retrying
-reuses files with the same bytes. The output directory retains earlier versions for audit
-and can also contain unreferenced files after an interrupted import. Existing fixed-name
-files and older catalogs remain readable at their recorded paths.
+the previous catalog registrations unchanged. The output directory retains earlier versions
+for audit and can also contain unreferenced files after an interrupted import.
+
+Use a local output directory that supports hard links. Each complete staged file is linked
+into that directory without replacing an existing name. If the destination already exists,
+the importer checks that it is a regular file and reads it once to verify its SHA-256 against
+the staged bytes. A mismatch, symbolic link or publication failure stops registration of
+both sources. Preserve conflicting files and retry from the original CSV in a fresh directory.
+The [recovery tests](../../tests/test_bstocks_data_plane.py) include readable files from a
+different capture with identical timestamps.
+
+This check applies at publication. It cannot repair a damaged file already in use or detect
+changes made after verification. Keep published files immutable. Existing fixed-name files
+and older catalogs retain their recorded paths.
 To apply the full-precision availability rule to previously registered captures, re-import
 the original CSV in a fresh catalog and directory. This preserves prior Parquet versions
 and the historical reports that reference them.

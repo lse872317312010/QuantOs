@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from hashlib import file_digest
 from pathlib import Path
+from stat import S_ISREG
 from tempfile import TemporaryDirectory
 
 import duckdb
@@ -15,13 +16,24 @@ BOOK_SOURCE_ID = "binance.bstocks.book"
 REFERENCE_SOURCE_ID = "binance.bstocks.reference"
 
 
+def _sha256(path: Path) -> str:
+    with path.open("rb") as handle:
+        return file_digest(handle, "sha256").hexdigest()
+
+
 def _publish_parquet(staged: Path, target: Path) -> Path:
-    """Expose a completed file under its content digest. Identical retries reuse the path."""
-    with staged.open("rb") as handle:
-        digest = file_digest(handle, "sha256").hexdigest()
+    """Publish without replacing an existing artifact, even on competing imports."""
+    digest = _sha256(staged)
     published = target / f"{staged.stem}-{digest}.parquet"
-    if not published.exists():
-        staged.replace(published)
+    try:
+        # Staging lives inside target. Link only complete files and let temporary
+        # directory cleanup remove the staging name after both publications.
+        published.hardlink_to(staged)
+    except FileExistsError:
+        if not S_ISREG(published.lstat().st_mode):
+            raise ValueError(f"{published.name} is not a regular Parquet file") from None
+        if _sha256(published) != digest:
+            raise ValueError(f"Parquet SHA-256 mismatch: {published.name}") from None
     return published
 
 
