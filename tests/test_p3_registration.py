@@ -515,3 +515,115 @@ def test_recovery_rejects_unlinked_withdrawal(
     assert recovered.entries("clean") == (clean, closed)
     with pytest.raises(ValueError, match="withdrawal link"):
         recovered.entries("demo")
+
+
+@pytest.mark.parametrize("damage", [
+    "orphan", "different-parent", "stale-review", "reversed", "gap",
+    "wrong-id", "wrong-version", "unapproved", "future-review", "changed-proposal", "bad-json",
+])
+def test_recovery_blocks_broken_registration_chain(
+    journal, args, demo, tmp_path, monkeypatch, damage,
+):
+    """A complete SQLite row from another rehearsal may not belong to this history."""
+    plan, item, review = args
+    now = demo.AT
+    monkeypatch.setattr(reg, "_now", lambda: now)
+    donor = reg.ForecastJournal.create(tmp_path / "donor.sqlite")
+    parent = replace(plan, forecast_id="other") if damage == "different-parent" else plan
+    donor.register(parent, item, demo.fixture_review(parent, item, now))
+    revision = replace(
+        plan, forecast_id="f2", supersedes=parent.forecast_id,
+        hypothesis=replace(plan.hypothesis, version=2),
+    )
+    approval = demo.fixture_review(revision, item, now)
+    now += timedelta(seconds=2)
+    second = donor.register(revision, item, approval)
+    third = replace(
+        plan, forecast_id="f3", supersedes="f2", hypothesis=replace(plan.hypothesis, version=3),
+    )
+    if damage == "gap":
+        event = donor.register(third, item, demo.fixture_review(third, item, now))
+    else:
+        event = second
+
+    now = demo.AT + timedelta(seconds=int(damage == "stale-review"))
+    if damage != "orphan":
+        journal.register(*args)
+    now += timedelta(seconds=5)
+    if damage == "wrong-id":
+        event = replace(event, forecast_id="unexpected")
+    elif damage == "wrong-version":
+        event = replace(event, version=3)
+    elif damage == "bad-json":
+        event = replace(event, payload="{")
+    elif damage in {"unapproved", "future-review", "changed-proposal"}:
+        payload = json.loads(event.payload)
+        if damage == "unapproved":
+            payload["review"]["approved"] = False
+        elif damage == "future-review":
+            payload["review"]["reviewed_at"] = now.isoformat()
+        else:
+            payload["proposal"]["probability"] = 0.6
+        event = replace(event, payload=reg._encode(payload))
+
+    with closing(sqlite3.connect(journal.path)) as db:
+        db.execute(
+            "INSERT INTO forecast_events VALUES (?,?,?,?,?,?,?,?,?)",
+            (event.forecast_id, event.kind, event.hypothesis_id, event.version,
+             event.recorded_at.isoformat(), event.target_end.isoformat(), event.payload,
+             event.digest, 0 if damage == "reversed" else 2),
+        )
+        db.commit()
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        before = db.execute("SELECT * FROM forecast_events ORDER BY sequence").fetchall()
+        assert event in [reg._read(row) for row in before]
+
+    recovered = reg.ForecastJournal(journal.path)
+    with pytest.raises(ValueError, match="registration chain"):
+        recovered.entries("demo")
+    with pytest.raises(ValueError, match="registration chain"):
+        recovered.register(plan, item, review)
+    with pytest.raises(ValueError, match="registration chain"):
+        recovered.withdraw(event.forecast_id, reviewer="fixture", reason="cancel")
+    next_plan = replace(
+        plan, forecast_id="next", supersedes=event.forecast_id,
+        hypothesis=replace(plan.hypothesis, version=event.version + 1),
+    )
+    with pytest.raises(ValueError, match="registration chain"):
+        recovered.register(next_plan, item, demo.fixture_review(next_plan, item, now))
+    with closing(sqlite3.connect(journal.path)) as db:
+        assert db.execute("SELECT * FROM forecast_events ORDER BY sequence").fetchall() == before
+
+    clean = replace(
+        plan, forecast_id="clean", hypothesis=replace(plan.hypothesis, hypothesis_id="clean"),
+    )
+    receipt = recovered.register(clean, item, demo.fixture_review(clean, item, now))
+    assert recovered.entries("clean") == (receipt,)
+
+
+def test_interleaved_revisions_with_equal_clocks_survive_backup(
+    journal, args, demo, tmp_path, monkeypatch,
+):
+    plan, item, _ = args
+    monkeypatch.setattr(reg, "_now", lambda: demo.AT)
+
+    def register(draft):
+        return journal.register(draft, item, demo.fixture_review(draft, item, demo.AT))
+
+    first = register(plan)
+    other = register(replace(
+        plan, forecast_id="g1", hypothesis=replace(plan.hypothesis, hypothesis_id="other"),
+    ))
+    second = register(replace(
+        plan, forecast_id="f2", supersedes="f1", hypothesis=replace(plan.hypothesis, version=2),
+    ))
+    cancelled = journal.withdraw("f1", reviewer="fixture", reason="withdraw old version")
+    restored = reg.ForecastJournal(tmp_path / "restored.sqlite")
+    with (
+        closing(sqlite3.connect(journal.path)) as source,
+        closing(sqlite3.connect(restored.path)) as backup,
+    ):
+        source.backup(backup)
+    assert restored.entries("demo") == (first, second, cancelled)
+    assert restored.entries("other") == (other,)
+    assert restored.register(*args) == first
