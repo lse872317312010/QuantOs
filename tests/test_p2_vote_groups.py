@@ -252,3 +252,100 @@ def test_tally_never_counts_a_truncated_statement(probe, tmp_path, extra):
     v = add_version(archive, [TALLY, TEXT, *extra])
     with pytest.raises(ValueError, match="limit"):
         probe.check_counts(archive, URI, v.available_at)
+
+
+def test_same_counts_can_hide_opposite_preference_revisions(probe, tmp_path):
+    db = tmp_path / "dissent.duckdb"
+    archive = FomcArchive(AnalyticalCatalog(db))
+    raise_rate = CUT.replace("lower", "raise")
+    original = TEXT.replace(HOLD, raise_rate)
+    swapped = TEXT.replace(CUT, raise_rate).replace(HOLD, CUT)
+    v1 = add_version(archive, [TALLY, original])
+    v2 = add_version(archive, ["Context.", TALLY, swapped], v1.version_id)
+    for version in (v1, v2):
+        counts = probe.check_counts(archive, URI, version.available_at)
+        assert counts["status"] == "named-counts-match"
+
+    tick = timedelta(microseconds=1)
+    with pytest.raises(SourceAvailabilityError):
+        probe.compare_dissent(archive, URI, v1.available_at - tick)
+    with pytest.raises(ValueError, match="predecessor"):
+        probe.compare_dissent(archive, URI, v2.available_at - tick)
+    diff = probe.compare_dissent(archive, URI, v2.available_at)
+    assert diff.changed == ("Dan Q. Green", "Eva Brown", "Fred Young")
+    assert diff.only_before == diff.only_after == ()
+    for vote, version, number, choices in (
+        (diff.before, v1, 2, [CUT, raise_rate]),
+        (diff.after, v2, 3, [raise_rate, CUT]),
+    ):
+        assert vote.paragraph == number
+        assert vote.link == FomcStatementEvidenceProvider(archive, URI, number).evidence_link(
+            version.available_at
+        )
+        assert [g.preference for g in vote.groups] == choices
+        for group in vote.groups:
+            quote = version.paragraph(number)[slice(*group.span)]
+            assert quote == " and ".join(group.voters) + ", who preferred to " + group.preference
+
+    v3 = add_version(archive, [original], v2.version_id)
+    reopened = FomcArchive(AnalyticalCatalog(db))
+    assert probe.compare_dissent(reopened, URI, v3.available_at - tick) == diff
+    assert probe.compare_dissent(reopened, URI, v3.available_at).before == diff.after
+
+
+def test_dissent_diff_separates_wording_order_and_missing_names(probe, tmp_path):
+    archive = FomcArchive(AnalyticalCatalog(tmp_path / "wording.duckdb"))
+    first = add_version(archive, [TEXT])
+    second = SECOND.replace("to maintain", "no change to").replace("Eva Brown", "Ian Gray")
+    reordered = f"{AGAINST}{second}; and {FIRST} at this meeting."
+    revision = add_version(archive, [reordered], first.version_id)
+    diff = probe.compare_dissent(archive, URI, revision.available_at)
+    assert diff.changed == ()
+    assert diff.only_before == ("Eva Brown",)
+    assert diff.only_after == ("Ian Gray",)
+    assert diff.after.groups[0].preference.startswith("no change to")
+
+
+@pytest.mark.parametrize("invalid", [
+    [TALLY],
+    [TEXT, TEXT],
+    [TEXT, "One member voted against the action."],
+    [TEXT, TALLY.replace("3 vote", "0 vote")],
+    [TEXT.replace("Fred Young", "Ben Jones")],
+])
+def test_dissent_diff_cannot_skip_an_unresolved_revision(probe, tmp_path, invalid):
+    archive = FomcArchive(AnalyticalCatalog(tmp_path / "blocked.duckdb"))
+    first = add_version(archive, [TEXT])
+    second = add_version(archive, invalid, first.version_id)
+    third = add_version(archive, [TEXT.replace("1/2", "1/4")], second.version_id)
+    for version in (second, third):
+        with pytest.raises(ValueError, match="cannot compare"):
+            probe.compare_dissent(archive, URI, version.available_at)
+
+
+def test_rebuild_uses_exact_parent_even_at_equal_availability(probe, tmp_path, monkeypatch):
+    from quantos.data import fomc
+
+    instant = datetime(2026, 11, 1, 6, 15, tzinfo=UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return instant.astimezone(tz)
+
+    monkeypatch.setattr(fomc, "datetime", Clock)
+    snapshots = []
+    for db in ("first.duckdb", "rebuilt.duckdb"):
+        archive = FomcArchive(AnalyticalCatalog(tmp_path / db))
+        parent = None
+        for text in (TEXT, TEXT.replace("1/2", "1/4")):
+            parent = archive.record(
+                URI, f"<p>{text}</p>".encode(), published_at=instant - timedelta(days=1),
+                first_seen_at=instant, supersedes_version_id=parent,
+            ).version_id
+        diff = probe.compare_dissent(archive, URI, instant)
+        assert diff.changed == ("Dan Q. Green",)
+        assert diff.before.link.available_at == diff.after.link.available_at == instant
+        assert diff.before.link.evidence_id != diff.after.link.evidence_id
+        snapshots.append(diff)
+    assert snapshots[0] == snapshots[1]
