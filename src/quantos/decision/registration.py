@@ -242,6 +242,60 @@ def _check_withdrawals(
             raise ValueError("withdrawal link mismatch")
 
 
+def _check_revision(entry: JournalEntry, previous: JournalEntry | None) -> None:
+    """Recheck the stored proposal, review and predecessor without reissuing a receipt."""
+    try:
+        payload = json.loads(entry.payload)
+        proposal = payload["proposal"]
+        hypothesis = proposal["hypothesis"]
+        receipt = payload["review"]
+        review = ReviewReceipt(
+            **{**receipt, "reviewed_at": datetime.fromisoformat(receipt["reviewed_at"])}
+        )
+        draft_at = as_utc(datetime.fromisoformat(proposal["draft_at"]))
+        as_of = as_utc(datetime.fromisoformat(proposal["as_of"]))
+        valid = (
+            proposal["forecast_id"] == entry.forecast_id
+            and hypothesis["hypothesis_id"] == entry.hypothesis_id
+            and type(hypothesis["version"]) is int
+            and hypothesis["version"] == entry.version == (previous.version + 1 if previous else 1)
+            and proposal["supersedes"] == (previous.forecast_id if previous else None)
+            and review.approved is True
+            and review.proposal_sha256 == _digest(_encode(proposal))
+            and as_of <= draft_at <= review.reviewed_at <= entry.recorded_at
+            and (previous is None or previous.recorded_at <= review.reviewed_at)
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("invalid registration chain payload") from exc
+    if not valid:
+        raise ValueError("registration chain mismatch")
+
+
+def _check_history(
+    db: sqlite3.Connection, *, hypothesis_id: str | None = None, forecast_id: str | None = None,
+) -> None:
+    _check_withdrawals(db, hypothesis_id=hypothesis_id, forecast_id=forecast_id)
+    # A retry can supply a different hypothesis for an already registered ID.
+    # Check both histories in the caller's transaction, in append order.
+    rows = db.execute(
+        """
+        SELECT * FROM forecast_events
+        WHERE kind='register' AND hypothesis_id IN (
+            SELECT ? UNION SELECT hypothesis_id FROM forecast_events WHERE forecast_id=?
+        )
+        ORDER BY hypothesis_id, sequence
+        """,
+        (hypothesis_id, forecast_id),
+    )
+    previous = None
+    for row in rows:
+        entry = _read(row)
+        if previous and entry.hypothesis_id != previous.hypothesis_id:
+            previous = None
+        _check_revision(entry, previous)
+        previous = entry
+
+
 def _insert(db: sqlite3.Connection, entry: JournalEntry) -> JournalEntry:
     latest = db.execute("SELECT * FROM forecast_events ORDER BY sequence DESC LIMIT 1").fetchone()
     if latest and _read(latest).recorded_at > entry.recorded_at:
@@ -287,7 +341,7 @@ class ForecastJournal:
         _required(hypothesis_id)
         with _open(self.path) as db, db:
             db.execute("BEGIN")
-            _check_withdrawals(db, hypothesis_id=hypothesis_id)
+            _check_history(db, hypothesis_id=hypothesis_id)
             rows = db.execute(
                 "SELECT * FROM forecast_events WHERE hypothesis_id=? ORDER BY sequence",
                 (hypothesis_id,),
@@ -311,7 +365,7 @@ class ForecastJournal:
         payload = _encode({"proposal": proposal, "review": asdict(review)})
         with _open(self.path) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            _check_withdrawals(
+            _check_history(
                 db, hypothesis_id=draft.hypothesis.hypothesis_id, forecast_id=draft.forecast_id,
             )
             row = db.execute(
@@ -370,7 +424,7 @@ class ForecastJournal:
         _required(forecast_id, reviewer, reason)
         with _open(self.path) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            _check_withdrawals(db, forecast_id=forecast_id)
+            _check_history(db, forecast_id=forecast_id)
             events = {
                 row[1]: _read(row)
                 for row in db.execute(
