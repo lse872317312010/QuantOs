@@ -235,3 +235,68 @@ def test_corrupt_provenance_blocks_required_evidence_and_revision_append(
         assert con.execute("SELECT version_id FROM quantos_fomc_statements").fetchall() == [
             (first.version_id,),
         ]
+
+
+@pytest.mark.parametrize("damage", [
+    "UPDATE quantos_fomc_statements SET supersedes_version_id = NULL WHERE revision = 2",
+    "UPDATE quantos_fomc_statements SET supersedes_version_id = version_id WHERE revision = 2",
+    "DELETE FROM quantos_fomc_statements WHERE revision = 2",
+    "UPDATE quantos_fomc_statements SET revision = 4 WHERE revision = 3",
+    "UPDATE quantos_fomc_statements SET raw_body = 'wrong' WHERE revision = 2",
+], ids=["missing-link", "self-link", "missing-parent", "gap", "damaged-parent"])
+def test_broken_ancestry_blocks_evidence_retry_and_append_but_preserves_old_citation(
+    archive, damage,
+):
+    repo, clock = archive
+    first = repo.record(URI, BODY, published_at=PUBLISHED, first_seen_at=SEEN)
+    clock.current += timedelta(days=1)
+    second = repo.record(
+        URI, REVISION, published_at=PUBLISHED, first_seen_at=clock.current,
+        supersedes_version_id=first.version_id,
+    )
+    clock.current += timedelta(days=1)
+    third = repo.record(
+        URI, b"<p>Third.</p>", published_at=PUBLISHED, first_seen_at=clock.current,
+        supersedes_version_id=second.version_id,
+    )
+    assert repo.as_of(URI, clock.current) == third
+    with repo.catalog.connection() as con:
+        con.execute(damage)
+
+    assert repo.as_of(URI, second.available_at - timedelta(microseconds=1)) == first
+    assert repo.as_of(URI, clock.current, version_id=first.version_id) == first
+    provider = FomcStatementEvidenceProvider(repo, URI, 1)
+    engine = EvidenceEngine((provider,), required_providers=(provider.name,))
+    batch = engine.collect(instrument="TEST", as_of=clock.current, context={})
+    assert not batch.evidence
+    assert len(batch.failures) == 1 and batch.failures[0].required
+    with pytest.raises(SourceAvailabilityError):
+        provider.evidence_link(clock.current, version_id=third.version_id)
+    for body in (third.raw_body, b"<p>Fourth.</p>"):
+        with pytest.raises(SourceAvailabilityError):
+            repo.record(
+                URI, body, published_at=PUBLISHED, first_seen_at=clock.current,
+                supersedes_version_id=third.version_id,
+            )
+    with repo.catalog.connection() as con:
+        assert not con.execute(
+            "SELECT 1 FROM quantos_fomc_statements WHERE raw_body = ?", [b"<p>Fourth.</p>"],
+        ).fetchall()
+
+
+def test_revision_clocks_may_tie_but_not_reverse_even_if_each_row_is_consistent(archive):
+    repo, clock = archive
+    first = repo.record(URI, BODY, published_at=PUBLISHED, first_seen_at=SEEN)
+    second = repo.record(
+        URI, REVISION, published_at=PUBLISHED, first_seen_at=SEEN,
+        supersedes_version_id=first.version_id,
+    )
+    assert repo.as_of(URI, clock.current) == second
+    with repo.catalog.connection() as con:
+        con.execute(
+            "UPDATE quantos_fomc_statements SET first_seen_at = ? WHERE revision = 2",
+            [SEEN - timedelta(seconds=1)],
+        )
+    with pytest.raises(SourceAvailabilityError, match="clocks moved backwards"):
+        repo.as_of(URI, clock.current)
+    assert repo.record(URI, BODY, published_at=PUBLISHED, first_seen_at=SEEN) == first
