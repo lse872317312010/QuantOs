@@ -65,7 +65,10 @@ its age. The health report measures quote age. Connection status requires separa
    its original precision. The latter must include a UTC offset and agree with
    `observed_timestamp_ms` after truncation to milliseconds. A missing ISO timestamp uses
    the millisecond sample time. A malformed or inconsistent ISO timestamp leaves both
-   records unavailable.
+   records unavailable. DuckDB stores these timestamps to microsecond precision. A nonzero
+   digit beyond six fractional places would move the capture earlier on conversion, so
+   both rows remain archived with null availability. Extra zeros are lossless. Reimport
+   affected CSVs into a fresh catalog before replay. Existing Parquet files are unchanged.
 3. Continue an old stream CSV when its update IDs preserve the timing contract. Start a fresh
    CSV for REST or streams with missing IDs so the explicit availability column can be saved.
    For a mixed archive, keep new captures in a versioned file. The offline research command
