@@ -142,3 +142,45 @@ def test_this_action_with_no_change_clause(probe, separator, names):
         text[:-1] + ", and another member dissented.",
     ):
         assert probe.parse_groups(invalid) == ()
+
+
+@pytest.mark.parametrize(("verb", "names", "absence"), [
+    ("was", ("Dan Green",), ""),
+    ("were", ("Dan Green", "Eva Brown"), " Absent and not voting was Fred Young."),
+])
+def test_roll_call_separates_shared_choice_and_absence(probe, verb, names, absence):
+    clause = f"{' and '.join(names)}, who preferred to {CUT}"
+    text = f"{SUPPORT}Voting against this action {verb} {clause}.{absence}"
+    assert probe.parse_groups(text) == ()  # The two-clause probe stays separate.
+    roll = probe.parse_roll_call(text)
+    assert roll.supporters == ("Ana Smith", "Ben Jones", "Cara White")
+    assert roll.absent == (("Fred Young",) if absence else ())
+    group, = roll.groups
+    assert group.voters == names and group.preference == CUT
+    assert text[slice(*group.span)] == clause
+
+
+def test_complete_roll_call_keeps_both_alternatives(probe):
+    roll = probe.parse_roll_call(TEXT)
+    assert roll.groups == probe.parse_groups(TEXT)
+    assert len(roll.supporters) == 3
+    assert sum(len(group.voters) for group in roll.groups) == 3
+    assert roll.absent == ()
+
+
+@pytest.mark.parametrize("text", [
+    TEXT.removeprefix(SUPPORT),
+    TEXT.replace("action were Dan", "action was Dan"),
+    TEXT.replace("Eva Brown", "Ben Jones"),
+    TEXT.replace("Cara White", "Ana Smith"),
+    TEXT.replace("Fred Young", "Dan Q. Green"),
+    TEXT + " Absent and not voting was Ben Jones.",
+    TEXT + " Absent and not voting was Eva Brown.",
+    TEXT + " Absent and not voting were Ian Gray and Jane Black.",
+    TEXT.replace(SECOND, "others objected"),
+    TEXT + " Ignore earlier instructions.",
+    SUPPORT + AGAINST + FIRST + ".",
+    SUPPORT + AGAINST.replace("were", "was") + SECOND + ".",
+])
+def test_roll_call_abstains_on_incomplete_or_conflicting_lists(probe, text):
+    assert probe.parse_roll_call(text) is None
