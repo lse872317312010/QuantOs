@@ -195,6 +195,53 @@ def _read(row: tuple) -> JournalEntry:
     return entry
 
 
+def _withdrawal_payload(original: JournalEntry, reviewer: str, reason: str) -> str:
+    _required(reviewer, reason)
+    return _encode({"reviewer": reviewer, "reason": reason, "original": original.digest})
+
+
+def _check_withdrawals(
+    db: sqlite3.Connection, *, hypothesis_id: str | None = None, forecast_id: str | None = None,
+) -> None:
+    """Validate both ends in one transaction, even if the imported hypothesis ID is wrong."""
+    rows = db.execute(
+        """
+        WITH affected AS (
+            SELECT ? AS hypothesis_id
+            UNION SELECT hypothesis_id FROM forecast_events WHERE forecast_id = ?
+        ), related AS (
+            SELECT forecast_id FROM forecast_events WHERE hypothesis_id IN affected
+        )
+        SELECT w.*, r.* FROM forecast_events AS w
+        LEFT JOIN forecast_events AS r
+          ON r.forecast_id = w.forecast_id AND r.kind = 'register'
+        WHERE w.kind = 'withdraw' AND w.forecast_id IN related
+        """,
+        (hypothesis_id, forecast_id),
+    )
+    for row in rows:
+        width = len(row) // 2
+        withdrawal_row, original_row = row[:width], row[width:]
+        withdrawn = _read(withdrawal_row)
+        if original_row[0] is None:
+            raise ValueError("withdrawal link missing registration")
+        original = _read(original_row)
+        try:
+            payload = json.loads(withdrawn.payload)
+            expected = _withdrawal_payload(original, payload["reviewer"], payload["reason"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("invalid withdrawal link payload") from exc
+        if (
+            withdrawn.payload != expected
+            or withdrawn.hypothesis_id != original.hypothesis_id
+            or withdrawn.version != original.version
+            or withdrawn.target_end != original.target_end
+            or withdrawn.recorded_at < original.recorded_at
+            or withdrawal_row[-1] <= original_row[-1]
+        ):
+            raise ValueError("withdrawal link mismatch")
+
+
 def _insert(db: sqlite3.Connection, entry: JournalEntry) -> JournalEntry:
     latest = db.execute("SELECT * FROM forecast_events ORDER BY sequence DESC LIMIT 1").fetchone()
     if latest and _read(latest).recorded_at > entry.recorded_at:
@@ -238,7 +285,9 @@ class ForecastJournal:
 
     def entries(self, hypothesis_id: str) -> tuple[JournalEntry, ...]:
         _required(hypothesis_id)
-        with _open(self.path) as db:
+        with _open(self.path) as db, db:
+            db.execute("BEGIN")
+            _check_withdrawals(db, hypothesis_id=hypothesis_id)
             rows = db.execute(
                 "SELECT * FROM forecast_events WHERE hypothesis_id=? ORDER BY sequence",
                 (hypothesis_id,),
@@ -262,6 +311,9 @@ class ForecastJournal:
         payload = _encode({"proposal": proposal, "review": asdict(review)})
         with _open(self.path) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            _check_withdrawals(
+                db, hypothesis_id=draft.hypothesis.hypothesis_id, forecast_id=draft.forecast_id,
+            )
             row = db.execute(
                 "SELECT * FROM forecast_events WHERE forecast_id=? AND kind='register'",
                 (draft.forecast_id,),
@@ -318,6 +370,7 @@ class ForecastJournal:
         _required(forecast_id, reviewer, reason)
         with _open(self.path) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            _check_withdrawals(db, forecast_id=forecast_id)
             events = {
                 row[1]: _read(row)
                 for row in db.execute(
@@ -328,7 +381,7 @@ class ForecastJournal:
             if "register" not in events:
                 raise ValueError("unknown forecast")
             original = events["register"]
-            payload = _encode({"reviewer": reviewer, "reason": reason, "original": original.digest})
+            payload = _withdrawal_payload(original, reviewer, reason)
             if "withdraw" in events:
                 if events["withdraw"].payload != payload:
                     raise ValueError("withdrawal conflict")

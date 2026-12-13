@@ -441,3 +441,77 @@ def test_legacy_guard_install_is_atomic_and_survives_backup(journal, args, tmp_p
             )
         db.commit()
     assert restored.entries("demo") == journal.entries("demo") == (original, withdrawn)
+
+
+@pytest.mark.parametrize("damage", [
+    "foreign", "orphan", "wrong-hypothesis", "wrong-version", "wrong-target",
+    "earlier-time", "earlier-sequence", "empty-reason", "bad-json",
+])
+def test_recovery_rejects_unlinked_withdrawal(
+    journal, args, demo, tmp_path, monkeypatch, damage,
+):
+    """A valid row digest alone cannot authorize cancelling a different registration."""
+    plan, item, review = args
+    monkeypatch.setattr(reg, "_now", lambda: demo.AT)
+    if damage != "orphan":
+        original = journal.register(*args)
+
+    donor = reg.ForecastJournal.create(tmp_path / "donor.sqlite")
+    other = replace(plan, probability=0.65) if damage == "foreign" else plan
+    source = donor.register(other, item, demo.fixture_review(other, item, demo.AT))
+    withdrawal = donor.withdraw(source.forecast_id, reviewer="fixture", reason="cancel")
+    if damage == "foreign":
+        assert source.digest != original.digest
+        assert source.target_end == original.target_end
+    elif damage != "orphan":
+        assert source == original
+    changes = {
+        "wrong-hypothesis": {"hypothesis_id": "unrelated"},
+        "wrong-version": {"version": 2},
+        "empty-reason": {"payload": withdrawal.payload.replace('"cancel"', '""')},
+        "bad-json": {"payload": "invalid"},
+        "wrong-target": {"target_end": source.target_end + timedelta(seconds=1)},
+        "earlier-time": {"recorded_at": demo.AT - timedelta(microseconds=1)},
+    }
+    event = replace(withdrawal, **changes.get(damage, {}))
+    with closing(sqlite3.connect(journal.path)) as db:
+        db.execute(
+            "INSERT INTO forecast_events VALUES (?,?,?,?,?,?,?,?,?)",
+            (event.forecast_id, event.kind, event.hypothesis_id, event.version,
+             event.recorded_at.isoformat(), event.target_end.isoformat(), event.payload,
+             event.digest, 0 if damage == "earlier-sequence" else 2),
+        )
+        db.commit()
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        before = db.execute("SELECT * FROM forecast_events ORDER BY sequence").fetchall()
+        assert event in [reg._read(row) for row in before]
+
+    recovered = reg.ForecastJournal(journal.path)
+    with pytest.raises(ValueError, match="withdrawal link"):
+        recovered.entries("demo")
+    if damage == "wrong-hypothesis":
+        with pytest.raises(ValueError, match="withdrawal link"):
+            recovered.entries("unrelated")
+    with pytest.raises(ValueError, match="withdrawal link"):
+        recovered.register(plan, item, review)
+    with pytest.raises(ValueError, match="withdrawal link"):
+        recovered.withdraw(plan.forecast_id, reviewer="fixture", reason="cancel")
+    if damage != "orphan":
+        next_plan = replace(
+            plan, forecast_id="f2", supersedes=plan.forecast_id,
+            hypothesis=replace(plan.hypothesis, version=2),
+        )
+        with pytest.raises(ValueError, match="withdrawal link"):
+            recovered.register(next_plan, item, demo.fixture_review(next_plan, item, demo.AT))
+    with closing(sqlite3.connect(journal.path)) as db:
+        assert db.execute("SELECT * FROM forecast_events ORDER BY sequence").fetchall() == before
+
+    # Unrelated history is still usable. Restore does not silently delete bad events.
+    independent = replace(
+        plan, forecast_id="clean", hypothesis=replace(plan.hypothesis, hypothesis_id="clean")
+    )
+    clean = recovered.register(independent, item, demo.fixture_review(independent, item, demo.AT))
+    closed = recovered.withdraw("clean", reviewer="fixture", reason="cancel")
+    assert recovered.entries("clean") == (clean, closed)
+    with pytest.raises(ValueError, match="withdrawal link"):
+        recovered.entries("demo")
