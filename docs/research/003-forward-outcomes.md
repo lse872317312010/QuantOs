@@ -22,6 +22,25 @@ For each valid session we classify:
 
 Using the actual close means early-close days are handled without hard-coding 16:00.
 
+## Pair availability for offline CSV research
+
+The CSV reader preserves the decimal text of the observation, availability,
+reference event and reference lag fields until it checks for nonnegative whole
+milliseconds. Zero-only fractions are allowed. An explicit availability time
+must be no later than sampling. Only a missing value can use the legacy stream
+update ID fallback. If the reference event column exists, each row needs a
+valid timestamp and the recorded lag must equal sample time minus event time.
+Older inputs without that column still require a nonnegative lag.
+
+The analysis excludes late, invalid or conflicting rows from both entries and
+exits and counts them once in `unverified_or_late_observations`. It keeps the
+existing match tolerance. Preserve the source and rerun affected analyses into
+a new directory. Previously saved signals or floating-point inputs may have
+lost precision. Rebuild from the original CSV before passing prepared rows
+to `forward_outcomes`. This historical analysis uses millisecond sample keys.
+Use the [catalog](../architecture/analytical-data-plane.md) for exact receipt
+queries including the ISO timestamp.
+
 ## Forward matching
 
 For a signal at timestamp t and horizon H, the analysis finds the first same-symbol observation
