@@ -571,3 +571,53 @@ def test_capture_change_before_materialization_preserves_previous_pair(
         register_basis_csv(catalog, path, output_dir=output)
     assert catalog.registered_sources() == before
     assert set(output.iterdir()) == set(previous)
+
+
+@pytest.mark.parametrize(
+    "column", ["observed_timestamp_ms", "reference_timestamp_ms", "available_timestamp_ms"]
+)
+@pytest.mark.parametrize("suffix", [".4", ".0000000000001"])
+def test_fractional_clock_cannot_replace_registered_pair(tmp_path, column, suffix):
+    source = tmp_path / "capture.csv"
+    output = tmp_path / "parquet"
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    write_capture(source, 10)
+    previous = register_basis_csv(catalog, source, output_dir=output)
+    registrations = catalog.registered_sources()
+
+    header = CAPTURE_HEADER + ",available_timestamp_ms"
+    good = f"{CAPTURE_MS},X,X,X,20,22,21,1,21,{CAPTURE_MS},0,1,0,0,7,{CAPTURE_MS}"
+    bad = good.split(",")
+    bad[header.split(",").index(column)] += suffix
+    source.write_text(f"{header}\n{good}\n{','.join(bad)}\n")
+    with pytest.raises(duckdb.InvalidInputException, match=column):
+        register_basis_csv(catalog, source, output_dir=output)
+
+    assert catalog.registered_sources() == registrations
+    assert set(output.glob("*.parquet")) == set(previous)
+
+
+def test_whole_decimal_clocks_keep_later_pair_time_and_distinct_events(tmp_path):
+    source = tmp_path / "capture.csv"
+    source.write_text(
+        f"{CAPTURE_HEADER},available_timestamp_ms\n"
+        f"{CAPTURE_MS}.0,X,X,X,10,12,11,1,11,{CAPTURE_MS - 7}.00,7,1,3,0,7,"
+        f"{CAPTURE_MS + 1}.000\n"
+    )
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    register_basis_csv(catalog, source, output_dir=tmp_path / "parquet")
+    sampled = datetime.fromtimestamp(CAPTURE_MS / 1000, UTC)
+    available = sampled + timedelta(milliseconds=1)
+
+    def query(source_id, at):
+        return catalog.query_as_of(
+            source_id, as_of=at, timestamp_column="ts_event",
+            columns=("ts_event", "ts_available"),
+        )
+
+    for source_id, age in ((BOOK_SOURCE_ID, 3), (REFERENCE_SOURCE_ID, 7)):
+        assert not query(source_id, available - timedelta(microseconds=1))
+        assert query(source_id, available) == [{
+            "ts_event": sampled - timedelta(milliseconds=age),
+            "ts_available": available,
+        }]
