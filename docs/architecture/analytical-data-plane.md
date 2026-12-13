@@ -57,7 +57,7 @@ its age. The health report measures quote age. Connection status requires separa
    a fresh catalog and directory, for example
    `bstocks-register-data --input data/stream_basis.csv --catalog data/replay.duckdb --output-dir data/replay`.
 2. New collectors stamp `available_timestamp_ms` after both inputs exist. The legacy
-   WebSocket collector's non-null `book_update_id` identifies a stream observation that was
+   WebSocket collector's integer `book_update_id` identifies a stream observation that was
    already received at sampling. Old REST batches recorded time before per-symbol responses.
    Rows with neither a verified pair time nor a stream update ID remain archived and
    unavailable for historical decisions. Re-exporting such rows cannot recover their clock.
@@ -71,6 +71,20 @@ its age. The health report measures quote age. Connection status requires separa
    For a mixed archive, keep new captures in a versioned file. The offline research command
    reports the number of unverified or late pairs and the usable observation count in
    `analysis_config.json`.
+
+For this legacy fallback, the local DuckDB and Polars readers accept only ASCII
+decimal digits in the nonnegative signed 64-bit range. They check the original
+CSV field before numeric inference. Text placeholders, fractions, signs and
+overflow cannot establish a receipt. A valid explicit pair time still works
+when the optional ID is invalid. In that case the derived ID is null and the
+raw CSV retains the original field. Repeated IDs can occur when sampling the
+same book. A well-formed ID alone cannot prove an uninterrupted connection.
+
+Appending to a file without an availability column would discard the explicit
+pair time. The writer rejects the entire batch before appending if any ID is
+not an integer in that range or the two clocks differ. Use a fresh file with
+explicit availability instead. Existing files are unchanged. Rebuild suspect
+catalogs and research outputs from original CSV bytes in a new directory.
 
 ## Source registry
 

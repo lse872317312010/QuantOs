@@ -186,6 +186,11 @@ def _verified_samples(frame: pl.DataFrame) -> pl.DataFrame:
     lag = clocks["reference_lag_ms"]
     legacy = pl.lit(False)
     if "book_update_id" in frame.columns:
+        # Parse the original ID before using it as evidence of a stream receipt.
+        # An invalid ID cannot establish availability, even if it is non-null.
+        update = pl.col("book_update_id").cast(pl.String)
+        update_id = update.str.extract(r"^([0-9]+)$", 1).cast(pl.Int64, strict=False)
+        frame = frame.with_columns(update_id.alias("book_update_id"))
         legacy = pl.col("book_update_id").is_not_null()
     known = legacy
     if "available_timestamp_ms" in clocks:
@@ -443,7 +448,9 @@ def analyze_file(
         raise FileNotFoundError(source)
 
     # CSV inference can erase tiny fractions before the availability check.
-    raw = pl.read_csv(source, schema_overrides=dict.fromkeys(PAIR_CLOCKS, pl.String))
+    raw = pl.read_csv(
+        source, schema_overrides=dict.fromkeys((*PAIR_CLOCKS, "book_update_id"), pl.String),
+    )
     input_count = raw.height
     verified = _verified_samples(raw)
     unverified_count = input_count - verified.height

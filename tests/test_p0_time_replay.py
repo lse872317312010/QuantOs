@@ -137,3 +137,61 @@ def test_catalog_replays_both_sides_at_the_actual_receipt(tmp_path):
         assert (snap.values.get("bid"), snap.values.get("reference_price")) == (bid, reference), (
             offset
         )
+
+
+@pytest.mark.parametrize("with_receipt_column", [False, True])
+def test_legacy_pair_needs_integer_update_id_in_catalog_and_research(
+    tmp_path, with_receipt_column,
+):
+    # Start with one eligible synthetic row. Only the ID, receipt and symbol vary.
+    with CAPTURES.open() as stream:
+        base = next(row for row in csv.DictReader(stream) if row["book_update_id"] == "1")
+    if not with_receipt_column:
+        del base["available_timestamp_ms"]
+    observed = base["observed_timestamp_ms"]
+    cases = [
+        ("EMPTY", "", None), ("TEXT", "unknown", None), ("SPACE", " ", None),
+        ("NAN", "NaN", None), ("BOOL", "true", None), ("NEG", "-1", None),
+        ("FRACTION", "42.5", None), ("TINY", "42.00000000000000001", None),
+        ("OVERFLOW", "9223372036854775808", None),
+        ("STREAM", "9007199254740993", None), ("REPEAT", "9007199254740993", None),
+    ]
+    expected = {"STREAM", "REPEAT"}
+    if with_receipt_column:
+        cases.extend([
+            ("REST", "", observed), ("EXPLICIT", "unknown", observed),
+            ("LATE", "42", str(int(observed) + 1)),
+        ])
+        expected.update({"REST", "EXPLICIT"})
+
+    source = tmp_path / "pairs.csv"
+    with source.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(base))
+        writer.writeheader()
+        for symbol, update, receipt in cases:
+            row = dict(base, symbol=symbol, book_update_id=update)
+            if with_receipt_column:
+                row["available_timestamp_ms"] = receipt
+            writer.writerow(row)
+
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    register_basis_csv(catalog, source, output_dir=tmp_path / "parquet")
+    target = tmp_path / "analysis"
+    analyze_file(source, target, horizons_s=(1,))
+    signals = pl.read_parquet(target / "signals.parquet")
+    for source_id in (BOOK_SOURCE_ID, REFERENCE_SOURCE_ID):
+        records = catalog.query_as_of(
+            source_id, as_of=START, timestamp_column="ts_event", limit=len(cases),
+        )
+        assert {r["instrument_id"] for r in records} == {f"{s}.BINANCE" for s in expected}
+        if source_id == BOOK_SOURCE_ID:
+            ids = {r["instrument_id"]: r["book_update_id"] for r in records}
+            assert ids["STREAM.BINANCE"] == 9007199254740993
+            if with_receipt_column:
+                assert ids["EXPLICIT.BINANCE"] is None
+    assert set(signals["symbol"]) == expected
+    assert signals.filter(pl.col("symbol") == "STREAM")["book_update_id"].item() == 9007199254740993
+    if with_receipt_column:
+        assert signals.filter(pl.col("symbol") == "EXPLICIT")["book_update_id"].item() is None
+    config = json.loads((target / "analysis_config.json").read_text())
+    assert config["unverified_or_late_observations"] == len(cases) - len(expected)
