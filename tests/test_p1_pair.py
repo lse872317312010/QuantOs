@@ -1,5 +1,6 @@
 """Isolated synthetic inputs. Never exercise success using the real CSV pin."""
 
+import json
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
@@ -171,3 +172,52 @@ def test_pair_requires_capture_digest_on_both_registrations(
     monkeypatch.setattr(probe, "register_basis_csv", wrong_source)
     with pytest.raises(ValueError, match="capture SHA-256"):
         probe.verify(tmp_path)
+
+
+def test_report_measures_one_replay_without_changing_default_output(
+    probe, tmp_path, pair, capsys, monkeypatch
+):
+    assert probe.main([str(tmp_path)]) == 0
+    default = json.loads(capsys.readouterr().out)
+    assert default["scope"] == "issue-23-same-cutoff-only"
+    monkeypatch.setattr(probe, "perf_counter_ns", iter([100, 142]).__next__)
+    monkeypatch.setattr(probe, "process_time_ns", iter([7, 60]).__next__)
+    assert probe.main(["--report", str(tmp_path)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["result"] == default
+    assert report["exit_code"] == 0 and report["error"] is None
+    assert report["elapsed_ns"] == 42
+    assert report["process_cpu_ns"] == 53
+    assert report["unmeasured"] == [
+        "original_capture", "network", "human_review", "monetary_cost"
+    ]
+
+
+@pytest.mark.parametrize("present", [False, True])
+def test_report_distinguishes_missing_and_rejected_inputs(probe, tmp_path, capsys, present):
+    (tmp_path / "statements.duckdb").touch()
+    if present:
+        (tmp_path / "live_snapshot.csv").write_bytes(b"x" * probe.CSV_SIZE)
+    assert probe.main(["--report", str(tmp_path)]) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["result"] is None and report["exit_code"] == 2
+    assert report["elapsed_ns"] >= 0 and report["process_cpu_ns"] >= 0
+    if present:
+        assert report["error"] == {"type": "ValueError"}
+    else:
+        assert report["error"] == {"type": "MissingOriginals", "missing": ["live_snapshot.csv"]}
+
+
+def test_report_keeps_io_failure_without_disclosing_local_path(
+    probe, tmp_path, capsys, monkeypatch
+):
+    def fail(folder):
+        raise OSError(f"read failed in {folder}")
+
+    monkeypatch.setattr(probe, "verify", fail)
+    assert probe.main(["--report", str(tmp_path)]) == 1
+    output = capsys.readouterr()
+    assert not output.err and str(tmp_path) not in output.out
+    report = json.loads(output.out)
+    assert report["exit_code"] == 1 and report["result"] is None
+    assert report["error"] == {"type": "OSError"}
