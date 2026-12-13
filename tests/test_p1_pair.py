@@ -87,6 +87,7 @@ def test_isolated_replay_keeps_originals_and_reports_both_ages(probe, tmp_path, 
     [
         (b".774783", b".774782", "before capture"),
         (b".774783", b".774784", "pair unavailable"),
+        (b".774783", b".7747839", "pair unavailable"),
         (b",10,12,", b",10,13,", "pair unavailable"),
         (b",150,0,", b",149,0,", "event clocks"),
     ],

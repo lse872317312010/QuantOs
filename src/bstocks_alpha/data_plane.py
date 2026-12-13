@@ -106,6 +106,8 @@ def register_basis_csv(
             capture_time = """
                 CASE
                     WHEN NULLIF(trim(observed_at_utc), '') IS NULL THEN ts_observed_ms
+                    -- TIMESTAMPTZ truncates beyond microseconds. Never backdate a capture.
+                    WHEN regexp_matches(observed_at_utc, '[.][0-9]{6}0*[1-9]') THEN NULL
                     WHEN regexp_matches(trim(observed_at_utc), '(Z|[+-][0-9]{2}:[0-9]{2})$')
                     THEN TRY_CAST(observed_at_utc AS TIMESTAMPTZ)
                 END
