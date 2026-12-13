@@ -45,8 +45,16 @@ PARAGRAPH_SHA = {
 }
 EXPECTED = {"bid": 734.89, "ask": 734.92, "reference_price": 735.04}
 QUERIES = (
-    SnapshotSourceQuery(BOOK_SOURCE_ID, "ts_event", "instrument_id", ("bid", "ask")),
-    SnapshotSourceQuery(REFERENCE_SOURCE_ID, "ts_event", "instrument_id", ("reference_price",)),
+    SnapshotSourceQuery(
+        BOOK_SOURCE_ID, "ts_event", "instrument_id",
+        ("bid", "ask", "book_age_ms", "capture_sequence", "ts_available"), prefix="book.",
+    ),
+    SnapshotSourceQuery(
+        REFERENCE_SOURCE_ID, "ts_event", "instrument_id",
+        ("reference_price", "reference_lag_ms", "reference_receive_age_ms",
+         "capture_sequence", "ts_available"),
+        prefix="ref.",
+    ),
 )
 
 
@@ -185,21 +193,46 @@ def _market(catalog: AnalyticalCatalog) -> dict:
         for q in early.quality
     ):
         raise ValueError("expected no observations before capture")
-    for at in (CAPTURE, CUTOFF):
-        pair = snapshot(at)
-        if pair.values != EXPECTED or any(
-            q.state != DataQualityState.HEALTHY for q in pair.quality
-        ):
-            raise ValueError("pair unavailable, unhealthy or different")
-    if tuple(q.freshness_s for q in pair.quality) != (0.151, 1.301):
+    captured = snapshot(CAPTURE)
+    pair = snapshot(CUTOFF)
+    if any(
+        q.state != DataQualityState.HEALTHY for view in (captured, pair) for q in view.quality
+    ) or captured.values != pair.values:
+        raise ValueError("pair unavailable, unhealthy or different")
+
+    # The latest event can come from a different CSV row on each side.
+    # Read the provenance alongside the prices in the same snapshot projections.
+    data = pair.values
+    prices = {
+        "bid": data["book.bid"],
+        "ask": data["book.ask"],
+        "reference_price": data["ref.reference_price"],
+    }
+    if prices != EXPECTED:
+        raise ValueError("pair unavailable, unhealthy or different")
+    sequence = data["book.capture_sequence"]
+    if type(sequence) is not int or sequence < 1 or sequence != data["ref.capture_sequence"]:
+        raise ValueError("unexpected paired capture sequence")
+    if (
+        data["book.ts_available"] != CAPTURE
+        or data["ref.ts_available"] != CAPTURE
+        or data["book.book_age_ms"] != 150
+        or data["ref.reference_receive_age_ms"] != 0
+        or data["ref.reference_lag_ms"] != 1300
+        or tuple(q.freshness_s for q in pair.quality) != (0.151, 1.301)
+    ):
         raise ValueError("unexpected event clocks")
     late = snapshot(CUTOFF + timedelta(seconds=30))
-    if late.values != EXPECTED or any(q.state != DataQualityState.STALE for q in late.quality):
+    if late.values != data or any(q.state != DataQualityState.STALE for q in late.quality):
         raise ValueError("expected stale quotes on fixed input")
     return {
         "csv_sha256": CSV_SHA,
         "capture": CAPTURE.isoformat(),
-        "values": pair.values,
+        "capture_sequence": sequence,
+        "book_age_ms": data["book.book_age_ms"],
+        "reference_receive_age_ms": data["ref.reference_receive_age_ms"],
+        "reference_lag_ms": data["ref.reference_lag_ms"],
+        "values": prices,
         "freshness_s": {q.source_id: q.freshness_s for q in pair.quality},
         "fixed_input_after_30s": [q.state for q in late.quality],
     }

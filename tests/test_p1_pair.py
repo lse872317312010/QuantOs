@@ -80,6 +80,10 @@ def test_isolated_replay_keeps_originals_and_reports_both_ages(probe, tmp_path, 
     assert result["statement"]["paragraph_sha256"] == probe.PARAGRAPH_SHA
     assert "Fixture" not in json.dumps(result)
     assert result["market"]["values"] == {"bid": 10, "ask": 12, "reference_price": 11}
+    assert result["market"]["capture_sequence"] == 1
+    assert result["market"]["book_age_ms"] == 150
+    assert result["market"]["reference_receive_age_ms"] == 0
+    assert result["market"]["reference_lag_ms"] == 1300
     assert result["market"]["freshness_s"] == {
         "binance.bstocks.book": 0.151,
         "binance.bstocks.reference": 1.301,
@@ -347,3 +351,42 @@ def test_misleading_review_evidence_blocks_report_without_leaking_text(
     assert code == 2 and report["result"] is None
     assert report["error"] == {"type": "ValueError"}
     assert "private wrong text" not in json.dumps(report)
+
+
+def test_identical_prices_and_freshness_cannot_hide_mixed_capture_rows(
+    probe, tmp_path, pair, monkeypatch,
+):
+    _, csv = pair
+    # At the same sampling instant, the second book wins the sequence tie,
+    # but its reference event is older. The latest reference comes from row one.
+    row = csv.read_bytes().splitlines()[1]
+    later = row.replace(b"1796021167474,1300", b"1796021167473,1301")
+    csv.write_bytes(csv.read_bytes() + later + b"\n")
+    pin_csv(probe, csv, monkeypatch)
+    with pytest.raises(ValueError, match="capture sequence"):
+        probe.verify(tmp_path)
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    (b",150,0,", b",150,1,"),
+    (b",1300,", b",1301,"),
+])
+def test_reference_clocks_checked_even_when_event_time_matches(
+    probe, tmp_path, pair, monkeypatch, old, new,
+):
+    _, csv = pair
+    csv.write_bytes(csv.read_bytes().replace(old, new))
+    pin_csv(probe, csv, monkeypatch)
+    with pytest.raises(ValueError, match="event clocks"):
+        probe.verify(tmp_path)
+
+
+def test_identical_replacement_between_capture_and_cutoff_is_not_the_fixed_pair(
+    probe, tmp_path, pair, monkeypatch,
+):
+    _, csv = pair
+    row = csv.read_bytes().splitlines()[1]
+    csv.write_bytes(csv.read_bytes() + row.replace(b".774783", b".774784") + b"\n")
+    pin_csv(probe, csv, monkeypatch)
+    with pytest.raises(ValueError, match="pair unavailable, unhealthy or different"):
+        probe.verify(tmp_path)
