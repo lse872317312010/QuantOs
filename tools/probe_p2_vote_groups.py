@@ -6,7 +6,7 @@ from datetime import datetime
 
 from probe_p2_dissent import _NAME, MAX_BYTES, MAX_PARAGRAPHS, signals
 
-from quantos.data.fomc import EXTRACTION_VERSION, FomcArchive, _paragraphs
+from quantos.data.fomc import EXTRACTION_VERSION, FomcArchive, StatementVersion, _paragraphs
 from quantos.evidence.fomc import FomcStatementEvidenceProvider
 from quantos.learning import EvidenceLink
 
@@ -107,7 +107,14 @@ def inspect_vote(archive: FomcArchive, uri: str, cutoff: datetime, paragraph: in
 
 def check_counts(archive: FomcArchive, uri: str, cutoff: datetime) -> dict:
     """Compare the explicit tally and named votes in one active revision only."""
-    active = archive.as_of(uri, cutoff)
+    counts, _ = _scan(archive, archive.as_of(uri, cutoff), cutoff)
+    return counts
+
+
+def _scan(
+    archive: FomcArchive, active: StatementVersion, cutoff: datetime,
+) -> tuple[dict, list[VoteParagraph]]:
+    uri = active.canonical_uri
     if len(active.raw_body) > MAX_BYTES:
         raise ValueError("statement exceeds probe limit")
     if active.extraction_version != EXTRACTION_VERSION:
@@ -115,6 +122,7 @@ def check_counts(archive: FomcArchive, uri: str, cutoff: datetime) -> dict:
     paragraphs = _paragraphs(active.raw_body)
     if len(paragraphs) > MAX_PARAGRAPHS:
         raise ValueError("paragraph limit exceeded")
+    votes = []
     tallies, lists, unresolved = [], [], []
     for number, text in enumerate(paragraphs, 1):
         tally = signals(text).get("tally")
@@ -130,6 +138,7 @@ def check_counts(archive: FomcArchive, uri: str, cutoff: datetime) -> dict:
         if tally:
             tallies.append({**citation, "for": tally[0], "against": tally[1]})
         elif roll:
+            votes.append(VoteParagraph(link, number, roll.groups))
             lists.append({
                 **citation,
                 "for": len(roll.supporters) or None,
@@ -161,4 +170,53 @@ def check_counts(archive: FomcArchive, uri: str, cutoff: datetime) -> dict:
         "tallies": tallies,
         "lists": lists,
         "unresolved": unresolved,
-    }
+    }, votes
+
+
+@dataclass(frozen=True)
+class DissentRevision:
+    before: VoteParagraph
+    after: VoteParagraph
+    changed: tuple[str, ...]
+    only_before: tuple[str, ...]
+    only_after: tuple[str, ...]
+
+
+def _choices(vote: VoteParagraph) -> dict[str, str]:
+    # Compare the bounded grammar only. Keep the original wording and spans in vote.
+    choices = {}
+    for group in vote.groups:
+        choice = group.preference.removesuffix(" at this meeting")
+        if choice == f"no change to {_TARGET}":
+            choice = f"maintain {_TARGET}"
+        for name in group.voters:
+            choices[name] = choice
+    return choices
+
+
+def compare_dissent(archive: FomcArchive, uri: str, cutoff: datetime) -> DissentRevision:
+    """Compare named dissent in the active text and its direct predecessor at cutoff."""
+    current = archive.as_of(uri, cutoff)
+    if current.supersedes_version_id is None:
+        raise ValueError("no predecessor available at cutoff")
+    previous = archive.as_of(uri, cutoff, version_id=current.supersedes_version_id)
+
+    def unique_vote(version: StatementVersion) -> VoteParagraph:
+        counts, votes = _scan(archive, version, cutoff)
+        # A missing numerical tally alone does not invalidate an explicit list.
+        if (
+            len(votes) != 1
+            or counts["unresolved"]
+            or counts["status"] in {"conflict", "ambiguous"}
+        ):
+            raise ValueError(f"cannot compare dissent in version {version.version_id}")
+        return votes[0]
+
+    before, after = unique_vote(previous), unique_vote(current)
+    old, new = _choices(before), _choices(after)
+    return DissentRevision(
+        before, after,
+        changed=tuple(sorted(n for n in old.keys() & new.keys() if old[n] != new[n])),
+        only_before=tuple(sorted(old.keys() - new.keys())),
+        only_after=tuple(sorted(new.keys() - old.keys())),
+    )
