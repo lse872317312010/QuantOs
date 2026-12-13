@@ -118,6 +118,26 @@ class StatementVersion:
         return paragraphs[number - 1]
 
 
+def _checked_chain(rows: list[tuple], *, stop_at: str | None) -> StatementVersion | None:
+    """Validate the ordered prefix through a citation, or the full chain for a new write."""
+    parent = None
+    for number, row in enumerate(rows, start=1):
+        version = StatementVersion(*row)
+        if version.revision != number or version.supersedes_version_id != (
+            parent.version_id if parent else None
+        ):
+            raise SourceAvailabilityError("broken FOMC statement revision chain")
+        if parent and (
+            version.first_seen_at < parent.first_seen_at
+            or version.available_at < parent.available_at
+        ):
+            raise SourceAvailabilityError("FOMC statement revision clocks moved backwards")
+        if version.version_id == stop_at:
+            return version
+        parent = version
+    return parent
+
+
 class FomcArchive:
     """Append-only statement versions in the existing local DuckDB catalog."""
 
@@ -163,25 +183,16 @@ class FomcArchive:
             raise TypeError("statement body must be bytes")
         digest = sha256(body).hexdigest()
         with self.catalog.transaction() as con:
-            previous = con.execute(
+            rows = con.execute(
                 """
                 SELECT * FROM quantos_fomc_statements
-                WHERE canonical_uri = ? AND version_id = ?
-                """,
-                [canonical_uri, digest],
-            ).fetchone()
-            if previous is not None:
-                return StatementVersion(*previous)
-
-            head_row = con.execute(
-                """
-                SELECT *
-                FROM quantos_fomc_statements WHERE canonical_uri = ?
-                ORDER BY revision DESC LIMIT 1
+                WHERE canonical_uri = ? ORDER BY revision
                 """,
                 [canonical_uri],
-            ).fetchone()
-            head = StatementVersion(*head_row) if head_row is not None else None
+            ).fetchall()
+            head = _checked_chain(rows, stop_at=digest)
+            if head and head.version_id == digest:
+                return head
             if supersedes_version_id != (head.version_id if head else None):
                 raise ValueError("revision must reference the current statement version")
 
@@ -215,16 +226,16 @@ class FomcArchive:
         # must verify both agree before returning any bytes. Filtering solely on
         # stored available_at can silently revive a superseded version.
         with self.catalog.connection() as con:
-            row = con.execute(
+            rows = con.execute(
                 """
                 SELECT * FROM quantos_fomc_statements
                 WHERE canonical_uri = ?
                   AND (available_at <= ? OR greatest(published_at, first_seen_at, recorded_at) <= ?)
-                  AND (? IS NULL OR version_id = ?)
-                ORDER BY revision DESC LIMIT 1
+                ORDER BY revision
                 """,
-                [canonical_uri, cutoff, cutoff, version_id, version_id],
-            ).fetchone()
-        if row is None:
+                [canonical_uri, cutoff, cutoff],
+            ).fetchall()
+        version = _checked_chain(rows, stop_at=version_id)
+        if version is None or (version_id is not None and version.version_id != version_id):
             raise SourceAvailabilityError("no matching FOMC statement version available at cutoff")
-        return StatementVersion(*row)
+        return version
