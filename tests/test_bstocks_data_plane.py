@@ -502,3 +502,72 @@ def test_read_checks_pinned_file_identity(tmp_path, monkeypatch, fault):
             as_of=datetime.fromtimestamp(CAPTURE_MS / 1000, UTC), registration=registered,
         )
     assert str(tmp_path) not in str(exc.value)
+
+
+def test_literal_capture_cannot_select_a_different_csv_by_glob(tmp_path):
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    output = tmp_path / "output"
+    original = tmp_path / "original.csv"
+    write_capture(original, 20)
+    previous = register_basis_csv(catalog, original, output_dir=output)
+    before = catalog.registered_sources()
+    # Both are real files. DuckDB interprets the brackets as a character class.
+    requested = tmp_path / "input[1].csv"
+    write_capture(requested, 10)
+    write_capture(tmp_path / "input1.csv", 30)
+    with pytest.raises(ValueError, match="literal CSV"):
+        register_basis_csv(catalog, requested, output_dir=output)
+    assert catalog.registered_sources() == before
+    assert set(output.iterdir()) == set(previous)
+
+
+def test_capture_digest_tracks_exact_input_even_when_quotes_are_unchanged(tmp_path):
+    from hashlib import sha256
+
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    path = tmp_path / "capture.csv"
+    write_capture(path, 10)
+    canonical = path.read_bytes().replace(b"\r\n", b"\n")
+    for raw in (canonical, canonical.replace(b"\n", b"\r\n")):
+        path.write_bytes(raw)
+        files = register_basis_csv(catalog, path, output_dir=tmp_path / "output")
+        sources = AnalyticalCatalog(catalog.path).registered_sources()
+        for key, parquet in zip((BOOK_SOURCE_ID, REFERENCE_SOURCE_ID), files, strict=True):
+            metadata = sources[key].source.metadata
+            assert metadata["capture_sha256"] == sha256(raw).hexdigest()
+            assert metadata["parquet_sha256"] == sha256(parquet.read_bytes()).hexdigest()
+            assert str(path) not in str(metadata)
+
+
+@pytest.mark.parametrize("mutation", ["append", "replace"])
+def test_capture_change_before_materialization_preserves_previous_pair(
+    tmp_path, monkeypatch, mutation,
+):
+    from bstocks_alpha import data_plane
+
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    path = tmp_path / "capture.csv"
+    output = tmp_path / "output"
+    write_capture(path, 10)
+    previous = register_basis_csv(catalog, path, output_dir=output)
+    before = catalog.registered_sources()
+    write_capture(path, 20)
+    replacement = tmp_path / "replacement.csv"
+    write_capture(replacement, 30)
+    digest = data_plane._sha256
+
+    def change_after_hash(file):
+        result = digest(file)
+        if file == path:
+            if mutation == "append":
+                with file.open("ab") as stream:
+                    stream.write(replacement.read_bytes().splitlines(keepends=True)[1])
+            else:
+                replacement.replace(file)
+        return result
+
+    monkeypatch.setattr(data_plane, "_sha256", change_after_hash)
+    with pytest.raises(ValueError, match="capture changed"):
+        register_basis_csv(catalog, path, output_dir=output)
+    assert catalog.registered_sources() == before
+    assert set(output.iterdir()) == set(previous)

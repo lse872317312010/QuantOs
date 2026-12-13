@@ -94,6 +94,20 @@ Parquet files in a staging directory. The completed files have names such as
 instrument registrations become visible together when one DuckDB transaction commits.
 Use the paths printed by the command or look them up by source ID.
 
+For a new import, both source registrations carry the same `capture_sha256` in
+their metadata. This is the SHA-256 of the original CSV bytes, including line endings.
+It is distinct from each output's `parquet_sha256`. The importer streams the input once
+for hashing and checks file identity, size and modification/change timestamps again
+after DuckDB materializes the table. A detected change aborts both exports. Use one
+closed regular local file in a trusted directory. DuckDB can interpret a literal path
+such as `input[1].csv` as `input1.csv`, so paths containing `*`, `?` or `[` are rejected
+before import. This check is not a file lock. An undetected swap and restoration or
+an untrusted original can still invalidate provenance.
+
+The catalog describes the current import. Keep the original CSV and a separate copy
+of the registration metadata for historical audit. Older registrations have no input
+digest. Never infer the CSV hash from a Parquet file or a later capture.
+
 Snapshots and health reports read the source registrations for the entire report in one
 query. A concurrent re-import becomes visible to the next report. A failed import leaves
 the previous catalog registrations unchanged. The output directory retains earlier versions

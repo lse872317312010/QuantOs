@@ -150,3 +150,24 @@ def test_revision_at_cutoff_cannot_be_hidden_by_pinned_id(probe, tmp_path, pair,
     )
     with pytest.raises(ValueError, match="unexpected active"):
         probe.verify(tmp_path)
+
+
+@pytest.mark.parametrize("source_id", ["binance.bstocks.book", "binance.bstocks.reference"])
+def test_pair_requires_capture_digest_on_both_registrations(
+    probe, tmp_path, pair, monkeypatch, source_id,
+):
+    register = probe.register_basis_csv
+
+    def wrong_source(catalog, *args, **kwargs):
+        paths = register(catalog, *args, **kwargs)
+        with catalog.connection() as db:
+            db.execute(
+                "UPDATE quantos_sources SET metadata_json = "
+                "json_merge_patch(metadata_json, ?) WHERE source_id = ?",
+                ['{"capture_sha256":"other"}', source_id],
+            )
+        return paths
+
+    monkeypatch.setattr(probe, "register_basis_csv", wrong_source)
+    with pytest.raises(ValueError, match="capture SHA-256"):
+        probe.verify(tmp_path)
