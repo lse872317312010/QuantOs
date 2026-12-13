@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -158,8 +159,14 @@ def run():
         rows = ForecastJournal(path).entries("demo")
         if rows != (first, second, end) or json.loads(end.payload)["original"] != second.digest:
             raise RuntimeError("history mismatch")
+        backup = Path(folder) / "backup.sqlite"
+        with closing(sqlite3.connect(path)) as source, closing(sqlite3.connect(backup)) as dest:
+            source.backup(dest)
+        # Use returned receipts, never a digest list derived from the backup itself.
+        verified = ForecastJournal(backup).verify_recovery((first.digest, second.digest, end.digest))
         return {
             "mode": "synthetic",
+            "verified_backup_events": verified,
             "sqlite": sqlite3.sqlite_version,
             "frames": frames,
             "entries": [

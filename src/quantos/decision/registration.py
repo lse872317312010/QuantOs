@@ -348,6 +348,37 @@ class ForecastJournal:
             )
             return tuple(_read(row) for row in rows)
 
+    def verify_recovery(self, receipts: tuple[str, ...]) -> int:
+        """Check one read-only snapshot against independently kept event digests.
+
+        Supply every committed event once, in global append order, through the
+        intended recovery point. This neither repairs the file nor enables writes.
+        """
+        if not isinstance(receipts, tuple) or not receipts or not all(
+            isinstance(digest, str) for digest in receipts
+        ):
+            raise ValueError("expected nonempty recovery receipts in append order")
+        uri = self.path.as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as db:
+            db.execute("BEGIN")
+            if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                raise ValueError("journal integrity check failed")
+            count, = db.execute("SELECT count(*) FROM forecast_events").fetchone()
+            if count != len(receipts):
+                raise ValueError("recovery receipt count mismatch")
+            hypotheses = set()
+            rows = db.execute("SELECT * FROM forecast_events ORDER BY sequence")
+            for sequence, row in enumerate(rows, start=1):
+                if row[-1] != sequence:
+                    raise ValueError("recovery sequence mismatch")
+                entry = _read(row)
+                if entry.digest != receipts[sequence - 1]:
+                    raise ValueError(f"recovery receipt mismatch at sequence {sequence}")
+                hypotheses.add(entry.hypothesis_id)
+            for hypothesis_id in hypotheses:
+                _check_history(db, hypothesis_id=hypothesis_id)
+            return count
+
     def register(
         self,
         draft: ForecastDraft,

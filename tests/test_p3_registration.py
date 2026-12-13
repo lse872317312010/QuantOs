@@ -38,6 +38,7 @@ def args(demo):
 def test_workspace_rehearsal_and_original_kept(demo):
     report = demo.run()
     assert report["mode"] == "synthetic"
+    assert report["verified_backup_events"] == 3
     assert [len(f["digests"]) for f in report["frames"]] == [1, 1, 1, 1, 1, 2, 3]
     first, second, cancelled = report["entries"]
     assert first["payload"]["proposal"]["probability"] == 0.55
@@ -489,6 +490,10 @@ def test_recovery_rejects_unlinked_withdrawal(
     recovered = reg.ForecastJournal(journal.path)
     with pytest.raises(ValueError, match="withdrawal link"):
         recovered.entries("demo")
+    if damage == "foreign":
+        # A mixed receipt set that matches the rows must still fail the link check.
+        with pytest.raises(ValueError, match="withdrawal link"):
+            recovered.verify_recovery((original.digest, event.digest))
     if damage == "wrong-hypothesis":
         with pytest.raises(ValueError, match="withdrawal link"):
             recovered.entries("unrelated")
@@ -626,4 +631,91 @@ def test_interleaved_revisions_with_equal_clocks_survive_backup(
         source.backup(backup)
     assert restored.entries("demo") == (first, second, cancelled)
     assert restored.entries("other") == (other,)
+    receipts = (first.digest, other.digest, second.digest, cancelled.digest)
+    assert restored.verify_recovery(receipts) == 4
+    with pytest.raises(ValueError, match="receipt mismatch"):
+        restored.verify_recovery((other.digest, first.digest, *receipts[2:]))
     assert restored.register(*args) == first
+
+
+def test_recovery_requires_the_withdrawal_even_when_a_stale_backup_is_valid(
+    journal, args, tmp_path,
+):
+    first = journal.register(*args)
+    stale = reg.ForecastJournal(tmp_path / "stale #1.sqlite")
+    with (
+        closing(sqlite3.connect(journal.path)) as source,
+        closing(sqlite3.connect(stale.path)) as backup,
+    ):
+        source.backup(backup)
+        assert backup.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+    cancelled = journal.withdraw(first.forecast_id, reviewer="fixture", reason="cancel")
+    expected = (first.digest, cancelled.digest)
+    assert stale.entries("demo") == (first,)
+    before = stale.path.read_bytes()
+    with pytest.raises(ValueError, match="receipt count"):
+        stale.verify_recovery(expected)
+    assert stale.path.read_bytes() == before
+    assert journal.verify_recovery(expected) == 2
+    with pytest.raises(ValueError, match="receipt count"):
+        journal.verify_recovery((first.digest,))
+
+
+def test_recovery_rejects_other_valid_content_for_the_same_id(
+    journal, args, demo, tmp_path, monkeypatch,
+):
+    monkeypatch.setattr(reg, "_now", lambda: demo.AT)
+    first = journal.register(*args)
+    other = reg.ForecastJournal.create(tmp_path / "other.sqlite")
+    plan, item, _ = args
+    changed = replace(plan, probability=0.65)
+    foreign = other.register(changed, item, demo.fixture_review(changed, item, demo.AT))
+    assert other.entries("demo") == (foreign,)
+    assert first.forecast_id == foreign.forecast_id and first.recorded_at == foreign.recorded_at
+    with pytest.raises(ValueError, match="receipt mismatch"):
+        other.verify_recovery((first.digest,))
+
+
+def test_recovery_checks_sequence_and_recomputes_payload_digest(journal, args):
+    first = journal.register(*args)
+    with closing(sqlite3.connect(journal.path)) as db:
+        db.execute("DROP TRIGGER prevent_event_change")
+        db.execute("UPDATE forecast_events SET sequence = 2")
+        db.commit()
+        with pytest.raises(ValueError, match="sequence"):
+            journal.verify_recovery((first.digest,))
+        db.execute("UPDATE forecast_events SET sequence = 1, payload = '{}'")
+        db.commit()
+    with pytest.raises(ValueError, match="digest mismatch"):
+        journal.verify_recovery((first.digest,))
+
+
+def test_recovery_needs_independent_receipts_and_an_existing_file(journal, tmp_path):
+    with pytest.raises(ValueError, match="receipts"):
+        journal.verify_recovery(())
+    missing = reg.ForecastJournal(tmp_path / "missing.sqlite")
+    with pytest.raises(sqlite3.OperationalError):
+        missing.verify_recovery(("a" * 64,))
+    assert not missing.path.exists()
+
+
+def test_recovery_uses_one_snapshot_across_concurrent_commit(journal, args, monkeypatch):
+    with closing(sqlite3.connect(journal.path)) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    first = journal.register(*args)
+    check = reg._check_history
+    committed = []
+
+    def check_snapshot(db, **kwargs):
+        # Commit on a separate connection between receipt and history checks.
+        patch.setattr(reg, "_check_history", check)
+        committed.append(journal.withdraw(first.forecast_id, reviewer="fixture", reason="cancel"))
+        assert db.execute("SELECT count(*) FROM forecast_events").fetchone() == (1,)
+        check(db, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reg, "_check_history", check_snapshot)
+        assert journal.verify_recovery((first.digest,)) == 1
+    with pytest.raises(ValueError, match="receipt count"):
+        journal.verify_recovery((first.digest,))
+    assert journal.verify_recovery((first.digest, committed[0].digest)) == 2
