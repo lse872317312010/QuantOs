@@ -4,9 +4,9 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 
-from probe_p2_dissent import _NAME, MAX_BYTES, MAX_PARAGRAPHS
+from probe_p2_dissent import _NAME, MAX_BYTES, MAX_PARAGRAPHS, signals
 
-from quantos.data.fomc import FomcArchive, _paragraphs
+from quantos.data.fomc import EXTRACTION_VERSION, FomcArchive, _paragraphs
 from quantos.evidence.fomc import FomcStatementEvidenceProvider
 from quantos.learning import EvidenceLink
 
@@ -103,3 +103,62 @@ def inspect_vote(archive: FomcArchive, uri: str, cutoff: datetime, paragraph: in
         cutoff, version_id=active.version_id
     )
     return VoteParagraph(link, paragraph, parse_groups(text))
+
+
+def check_counts(archive: FomcArchive, uri: str, cutoff: datetime) -> dict:
+    """Compare the explicit tally and named votes in one active revision only."""
+    active = archive.as_of(uri, cutoff)
+    if len(active.raw_body) > MAX_BYTES:
+        raise ValueError("statement exceeds probe limit")
+    if active.extraction_version != EXTRACTION_VERSION:
+        raise ValueError("unsupported statement extraction version")
+    paragraphs = _paragraphs(active.raw_body)
+    if len(paragraphs) > MAX_PARAGRAPHS:
+        raise ValueError("paragraph limit exceeded")
+    tallies, lists, unresolved = [], [], []
+    for number, text in enumerate(paragraphs, 1):
+        tally = signals(text).get("tally")
+        roll = _parse(text)
+        if not tally and not roll and not re.search(
+            r"\b(?:vot(?:e[ds]?|ing)|dissent\w*|against|absent)\b", text, re.IGNORECASE
+        ):
+            continue
+        link = FomcStatementEvidenceProvider(archive, uri, number).evidence_link(
+            cutoff, version_id=active.version_id
+        )
+        citation = {"paragraph": number, "id": link.evidence_id}
+        if tally:
+            tallies.append({**citation, "for": tally[0], "against": tally[1]})
+        elif roll:
+            lists.append({
+                **citation,
+                "for": len(roll.supporters) or None,
+                "against": sum(len(group.voters) for group in roll.groups),
+                "groups": len(roll.groups),
+                "absent": len(roll.absent) or None,
+            })
+        else:
+            unresolved.append(citation)
+
+    status = "insufficient"
+    if len({(t["for"], t["against"]) for t in tallies}) > 1:
+        status = "conflict"
+    elif len(lists) > 1 or len(tallies) > 1:
+        status = "ambiguous"
+    elif tallies and lists:
+        stated, named = tallies[0], lists[0]
+        if named["against"] != stated["against"] or (
+            named["for"] is not None and named["for"] != stated["for"]
+        ):
+            status = "conflict"
+        elif not unresolved:
+            status = "named-counts-match" if named["for"] else "dissent-count-only-match"
+    return {
+        "version": active.version_id,
+        "available": active.available_at.isoformat(),
+        "uri": uri,
+        "status": status,
+        "tallies": tallies,
+        "lists": lists,
+        "unresolved": unresolved,
+    }
