@@ -6,7 +6,9 @@ import shutil
 from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
+from platform import python_version
 from tempfile import TemporaryDirectory
+from time import perf_counter_ns, process_time_ns
 
 import duckdb
 from probe_p2_graphiti import BODY_SHA, PUBLISHED, TICK, URI
@@ -112,13 +114,19 @@ def _market(catalog: AnalyticalCatalog) -> dict:
     }
 
 
+class MissingOriginals(ValueError):
+    def __init__(self, names: list[str]):
+        self.names = names
+        super().__init__("missing originals: " + ", ".join(names))
+
+
 def verify(folder: Path) -> dict:
     """Use only the trusted, closed original archive and the exact pinned CSV."""
     database = folder / "statements.duckdb"
     source = folder / "live_snapshot.csv"
     missing = [path.name for path in (database, source) if not path.is_file()]
     if missing:
-        raise ValueError("missing originals: " + ", ".join(missing))
+        raise MissingOriginals(missing)
     with source.open("rb") as stream:
         data = stream.read(CSV_SIZE + 1)
     if len(data) != CSV_SIZE or sha256(data).hexdigest() != CSV_SHA:
@@ -156,11 +164,55 @@ def verify(folder: Path) -> dict:
     }
 
 
-if __name__ == "__main__":
+def measured_replay(folder: Path) -> tuple[int, dict]:
+    """Measure one offline attempt, including failed checks and temporary cleanup."""
+    wall_start = perf_counter_ns()
+    cpu_start = process_time_ns()
+    try:
+        result = verify(folder)
+    except (ValueError, OSError, duckdb.Error) as exc:
+        # Only expose fixed input names and the error class in shareable diagnostics.
+        error = {"type": type(exc).__name__}
+        if isinstance(exc, MissingOriginals):
+            error["missing"] = exc.names
+        result = None
+        code = 2 if isinstance(exc, ValueError) else 1
+    else:
+        error = None
+        code = 0
+    cpu_ns = process_time_ns() - cpu_start
+    elapsed_ns = perf_counter_ns() - wall_start
+    return code, {
+        "scope": "issue-23-offline-attempt",
+        "python_version": python_version(),
+        "duckdb_version": duckdb.__version__,
+        "exit_code": code,
+        "elapsed_ns": elapsed_ns,
+        "process_cpu_ns": cpu_ns,
+        "unmeasured": ["original_capture", "network", "human_review", "monetary_cost"],
+        "error": error,
+        "result": result,
+    }
+
+
+def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
-    args = parser.parse_args()
+    parser.add_argument(
+        "--report", action="store_true",
+        help="emit JSON with offline wall and CPU times even for failed checks",
+    )
+    args = parser.parse_args(argv)
+    if args.report:
+        code, report = measured_replay(args.folder)
+        print(json.dumps(report, indent=2))
+        return code
     try:
         print(json.dumps(verify(args.folder), indent=2))
     except ValueError as exc:
         parser.error(str(exc))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
