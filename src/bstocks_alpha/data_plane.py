@@ -52,9 +52,9 @@ def register_basis_csv(
 ) -> tuple[Path, Path]:
     """Split a paired capture into book and reference Parquet sources.
 
-    Receipt ages must be nonnegative whole milliseconds in decimal notation
-    (an all-zero fractional part is allowed). A malformed age aborts both
-    exports and leaves any previously registered pair in place.
+    Epoch clocks and receipt ages must be nonnegative whole milliseconds
+    in decimal notation (an all-zero fractional part is allowed). Invalid
+    values abort both exports and leave any previously registered pair in place.
     """
     # DuckDB expands globs even when a file with the literal name exists.
     source = Path(csv_path).absolute()
@@ -73,20 +73,28 @@ def register_basis_csv(
         # The original REST collector stamped the batch before fetching each
         # reference. Its precise availability cannot be recovered from the file.
         legacy_sample = "CASE WHEN book_update_id IS NOT NULL THEN observed_timestamp_ms END"
-        available_ms = (
-            f"COALESCE(CAST(available_timestamp_ms AS BIGINT), {legacy_sample})"
-            if "available_timestamp_ms" in columns else legacy_sample
-        )
         # Inference can erase small fractions, and a direct BIGINT cast rounds them.
-        # Parse the original fields before either half of the pair is published.
-        csv_types = {"book_age_ms": "VARCHAR", "reference_receive_age_ms": "VARCHAR"}
+        # Validate original text before deriving event or availability timestamps.
+        csv_types = {
+            "observed_timestamp_ms": "VARCHAR",
+            "reference_timestamp_ms": "VARCHAR",
+            "book_age_ms": "VARCHAR",
+            "reference_receive_age_ms": "VARCHAR",
+        }
+        available_ms = legacy_sample
+        if "available_timestamp_ms" in columns:
+            csv_types["available_timestamp_ms"] = "VARCHAR"
+            available_ms = f"""
+                CASE WHEN available_timestamp_ms IS NULL THEN {legacy_sample}
+                     ELSE whole_ms(available_timestamp_ms, 'available_timestamp_ms') END
+            """
         con.execute(
             """
-            CREATE TEMP MACRO receipt_age(raw_ms, field_name) AS
+            CREATE TEMP MACRO whole_ms(raw_ms, field_name) AS
                 COALESCE(
                     CASE WHEN regexp_full_match(trim(raw_ms), '[+]?[0-9]+([.]0+)?')
                          THEN TRY_CAST(trim(raw_ms) AS BIGINT) END,
-                    error('invalid receipt age in ' || field_name)
+                    error('invalid whole milliseconds in ' || field_name)
                 )
             """
         )
@@ -104,29 +112,37 @@ def register_basis_csv(
         con.execute(
             f"""
             CREATE TEMP TABLE basis AS
-            WITH captures AS (
+            WITH parsed AS (
                 SELECT
                     * REPLACE (
-                        receipt_age(book_age_ms, 'book_age_ms') AS book_age_ms,
-                        receipt_age(reference_receive_age_ms, 'reference_receive_age_ms')
+                        whole_ms(observed_timestamp_ms, 'observed_timestamp_ms')
+                            AS observed_timestamp_ms,
+                        whole_ms(reference_timestamp_ms, 'reference_timestamp_ms')
+                            AS reference_timestamp_ms,
+                        whole_ms(book_age_ms, 'book_age_ms') AS book_age_ms,
+                        whole_ms(reference_receive_age_ms, 'reference_receive_age_ms')
                             AS reference_receive_age_ms
                     ),
-                    row_number() OVER () AS capture_sequence,
-                    make_timestamptz(observed_timestamp_ms::BIGINT * 1000) AS ts_observed_ms,
+                    row_number() OVER () AS capture_sequence
+                FROM read_csv_auto(?, header = true, types = ?)
+            ), captures AS (
+                SELECT
+                    *,
+                    make_timestamptz(observed_timestamp_ms * 1000) AS ts_observed_ms,
                     {available_ms} AS known_ms,
                     {capture_time} AS ts_capture
-                FROM read_csv_auto(?, header = true, types = ?)
+                FROM parsed
             )
             SELECT
                 *,
                 symbol || '.BINANCE' AS instrument_id,
-                to_timestamp((observed_timestamp_ms - book_age_ms) / 1000.0) AS ts_book,
+                make_timestamptz((observed_timestamp_ms - book_age_ms) * 1000) AS ts_book,
                 CASE
                     WHEN known_ms IS NOT NULL
                          AND date_trunc('milliseconds', ts_capture) = ts_observed_ms
-                    THEN greatest(make_timestamptz(known_ms::BIGINT * 1000), ts_capture)
+                    THEN greatest(make_timestamptz(known_ms * 1000), ts_capture)
                 END AS ts_available,
-                to_timestamp(reference_timestamp_ms / 1000.0) AS ts_reference
+                make_timestamptz(reference_timestamp_ms * 1000) AS ts_reference
             FROM captures
             """,
             [str(source), csv_types],

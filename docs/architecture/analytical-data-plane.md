@@ -94,6 +94,15 @@ Parquet files in a staging directory. The completed files have names such as
 instrument registrations become visible together when one DuckDB transaction commits.
 Use the paths printed by the command or look them up by source ID.
 
+The paired CSV importer checks the original decimal text of `observed_timestamp_ms`,
+`reference_timestamp_ms` and any nonempty `available_timestamp_ms` before conversion.
+Like receipt ages, these fields require nonnegative whole milliseconds. A trailing
+zero fraction such as `.000` is valid. A nonzero fraction can bring a quote forward
+if rounded down, so it aborts the entire import even on the final row. A blank or
+absent availability field still uses the legacy rules above. Keep submillisecond
+sample precision in `observed_at_utc`. Preserve rejected files for investigation
+and do not round them to make the import pass.
+
 For a new import, both source registrations carry the same `capture_sha256` in
 their metadata. This is the SHA-256 of the original CSV bytes, including line endings.
 It is distinct from each output's `parquet_sha256`. The importer streams the input once
