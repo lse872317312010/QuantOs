@@ -76,6 +76,7 @@ def register_basis_csv(
         # Inference can erase small fractions, and a direct BIGINT cast rounds them.
         # Validate original text before deriving event or availability timestamps.
         csv_types = {
+            "book_update_id": "VARCHAR",
             "observed_timestamp_ms": "VARCHAR",
             "reference_timestamp_ms": "VARCHAR",
             "book_age_ms": "VARCHAR",
@@ -115,6 +116,8 @@ def register_basis_csv(
             WITH parsed AS (
                 SELECT
                     * REPLACE (
+                        CASE WHEN regexp_full_match(book_update_id, '[0-9]+')
+                             THEN TRY_CAST(book_update_id AS BIGINT) END AS book_update_id,
                         whole_ms(observed_timestamp_ms, 'observed_timestamp_ms')
                             AS observed_timestamp_ms,
                         whole_ms(reference_timestamp_ms, 'reference_timestamp_ms')

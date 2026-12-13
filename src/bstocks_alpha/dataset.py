@@ -30,7 +30,9 @@ def append_snapshot_csv(
         # identifies a completed pair and its sample time is the availability.
         legacy_header = [name for name in fieldnames if name != "available_timestamp_ms"]
         if existing_header == legacy_header and all(
-            row["book_update_id"] is not None and row["available_timestamp_ms"] == row["observed_timestamp_ms"]
+            type(row["book_update_id"]) is int
+            and 0 <= row["book_update_id"] < 2**63
+            and row["available_timestamp_ms"] == row["observed_timestamp_ms"]
             for row in rows
         ):
             fieldnames = legacy_header
