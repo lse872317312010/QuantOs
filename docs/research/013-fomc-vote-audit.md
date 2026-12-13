@@ -117,3 +117,44 @@ with TemporaryDirectory() as tmp:
     assert counts == [(9, 2, 1), (11, 1, 0), (10, 2, 0), (9, 3, 0)]
 PY
 ```
+
+## 跨段核对明示票数和具名反对者（2026-12-13，北京时间）
+
+[私有研究台的 P1 正文](https://quantos-research-desk.lse87231731.chatgpt.site/#roadmap/P1)是已用于开发的 2026 年 10 月 28 日声明。第 1 段的声明发布表决为 10 比 2。第 5 段列出两名反对政策行动的委员，共用一个偏好说明。按人计数得到 2，按方案计数会误得 1。两段的反对数相符，标为 `dissent-count-only-match`。正文没有给出赞成者名单，不能核实这 10 人的身份，也不推断缺席人数。数值相同不证明两种表决程序等同。
+
+本次临时归档于北京时间 10:42:42.737908 可用。第 1、5 段的 ID 分别与[原件复验清单](../../tools/verify_p1_pair.py)一致。重新打开后结果相同。仅核对同一版本的文字，不重建 11 月 30 日行情或历史接收时刻，不替代第 2 段区间及其余人工抽查。四份 2025 年回归材料均有名单，但没有命中明示票数句式，全部保留为证据不足。冻结规则与原评分未改。
+
+[核对函数](../../tools/probe_p2_vote_groups.py)扫描截止点生效版本的所有非空段落，沿用 8 KiB 和 16 段上限。仅在赞成和反对名单都列明且人数与票数一致时返回 `named-counts-match`。明示票数互相矛盾或唯一名单与对应票数不符时标记冲突。重复票数或多份名单保留歧义，不拼接。单边缺失或另有未解析的投票关键词段时不报告匹配。关键词可能漏掉改写或误拦背景句。只核对有限英文句式中的计数，不核实委员身份、投票动机或材料真实性。
+
+在仓库根目录将路径换成从 P1 抽查页下载的正文。使用本次读入时间，保留原始字节，核对哈希后只写临时库。
+
+```bash
+PYTHONPATH=tools python - /path/to/p1-fomc-body.txt <<'PY'
+import json
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from probe_p2_graphiti import load_inputs, URI
+from probe_p2_vote_groups import check_counts
+from quantos.data import AnalyticalCatalog
+from quantos.data.fomc import FomcArchive
+from verify_p1_pair import CITATIONS
+
+with TemporaryDirectory() as tmp:
+    db = AnalyticalCatalog(Path(tmp) / "audit.duckdb")
+    archive = FomcArchive(db)
+    versions, _ = load_inputs(archive, Path(sys.argv[1]))
+    cutoff = versions[0].available_at
+    result = check_counts(archive, URI, cutoff)
+    assert result == check_counts(FomcArchive(db), URI, cutoff)
+    assert result["status"] == "dissent-count-only-match"
+    assert result["tallies"] == [
+        {"paragraph": 1, "id": CITATIONS[1], "for": 10, "against": 2}
+    ]
+    assert result["lists"] == [
+        {"paragraph": 5, "id": CITATIONS[5], "for": None, "against": 2,
+         "groups": 1, "absent": None}
+    ]
+    print(json.dumps(result, indent=2))
+PY
+```

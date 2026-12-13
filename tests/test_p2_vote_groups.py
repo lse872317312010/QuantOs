@@ -184,3 +184,71 @@ def test_complete_roll_call_keeps_both_alternatives(probe):
 ])
 def test_roll_call_abstains_on_incomplete_or_conflicting_lists(probe, text):
     assert probe.parse_roll_call(text) is None
+
+
+TALLY = "The Committee approved the following statement for release by a 3 – 3 vote:"
+URI = "https://www.federalreserve.gov/newsevents/pressreleases/monetary20200101a.htm"
+
+
+def add_version(archive, paragraphs, previous=None):
+    now = datetime.now(UTC)
+    return archive.record(
+        URI, "".join(f"<p>{p}</p>" for p in paragraphs).encode(),
+        published_at=now - timedelta(days=1), first_seen_at=now,
+        supersedes_version_id=previous,
+    )
+
+
+@pytest.mark.parametrize(("paragraphs", "status"), [
+    ([TEXT, TALLY], "named-counts-match"),
+    ([TALLY, TEXT + " Absent and not voting was Ian Gray."], "named-counts-match"),
+    ([TALLY.replace("3 –", "4 –"), TEXT], "conflict"),
+    ([TALLY.replace("3 vote", "2 vote"), TEXT], "conflict"),
+    ([TALLY, TEXT, TALLY.replace("3 vote", "0 vote")], "conflict"),
+    ([TALLY, TEXT, TEXT], "ambiguous"),
+    ([TALLY, TALLY, TEXT], "ambiguous"),
+    ([TALLY], "insufficient"),
+    ([TEXT], "insufficient"),
+    ([TALLY, TEXT, "One member voted against the decision."], "insufficient"),
+    ([TALLY, TEXT.replace("Eva Brown", "Ben Jones")], "insufficient"),
+])
+def test_tally_reconciles_people_not_groups(probe, tmp_path, paragraphs, status):
+    archive = FomcArchive(AnalyticalCatalog(tmp_path / "counts.duckdb"))
+    v = add_version(archive, paragraphs)
+    result = probe.check_counts(archive, URI, v.available_at)
+    assert result["status"] == status
+    assert len(result["unresolved"]) == int(status == "insufficient" and len(paragraphs) > 1)
+    if status == "named-counts-match":
+        named, = result["lists"]
+        assert (named["for"], named["against"], named["groups"]) == (3, 3, 2)
+        assert named["absent"] == (1 if "Absent" in paragraphs[-1] else None)
+
+
+def test_tally_only_checks_named_side_and_never_joins_revisions(probe, tmp_path):
+    archive = FomcArchive(AnalyticalCatalog(tmp_path / "revision.duckdb"))
+    names = AGAINST + SECOND + "."
+    v1 = add_version(archive, [TALLY, names])
+    v2 = add_version(archive, [TALLY.replace("3 vote", "2 vote"), names], v1.version_id)
+    v3 = add_version(archive, [names], v2.version_id)
+    reopened = FomcArchive(archive.catalog)
+    tick = timedelta(microseconds=1)
+    with pytest.raises(SourceAvailabilityError):
+        probe.check_counts(reopened, URI, v1.available_at - tick)
+    before = probe.check_counts(reopened, URI, v2.available_at - tick)
+    assert before["status"] == "conflict" and before["version"] == v1.version_id
+    result = probe.check_counts(reopened, URI, v2.available_at)
+    assert result["status"] == "dissent-count-only-match"
+    assert result["lists"][0]["for"] is None
+    assert result["lists"][0]["against"] == 2
+    for row in result["tallies"] + result["lists"]:
+        provider = FomcStatementEvidenceProvider(reopened, URI, row["paragraph"])
+        assert row["id"] == provider.evidence_link(v2.available_at).evidence_id
+    assert probe.check_counts(reopened, URI, v3.available_at)["status"] == "insufficient"
+
+
+@pytest.mark.parametrize("extra", [["Other."] * 15, ["x" * 8192]])
+def test_tally_never_counts_a_truncated_statement(probe, tmp_path, extra):
+    archive = FomcArchive(AnalyticalCatalog(tmp_path / "large.duckdb"))
+    v = add_version(archive, [TALLY, TEXT, *extra])
+    with pytest.raises(ValueError, match="limit"):
+        probe.check_counts(archive, URI, v.available_at)
