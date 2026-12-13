@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime
 
 import polars as pl
@@ -77,3 +78,49 @@ def test_overflow_from_finite_prices_keeps_match_but_leaves_return_unscored():
     assert first["forward_trade_return_bps"] is None
     assert first["forward_mid_return_bps"] is None
     assert first["basis_convergence_bps"] == 0.0
+
+
+def test_research_rejects_conflicting_pair_clocks_before_matching():
+    rows = [
+        observation(0, reference_timestamp_ms=T0),
+        observation(1000, reference_timestamp_ms=T0 + 1001),
+        observation(1020, reference_timestamp_ms=T0 + 1000),
+        observation(1040, reference_timestamp_ms=None),
+        observation(1100, reference_timestamp_ms=T0 + 1090, reference_lag_ms=10),
+    ]
+    signals = prepare_signals(pl.DataFrame(rows))
+    assert signals["observed_timestamp_ms"].to_list() == [T0, T0 + 1100]
+    for tolerance, expected in [(99, None), (100, 100)]:
+        result = forward_outcomes(signals, horizons_s=(1,), max_match_lag_ms=tolerance)
+        assert result["forward_match_lag_ms"].to_list() == [expected, None]
+
+
+def test_csv_clock_inference_cannot_make_late_exits_eligible(tmp_path):
+    source, target = tmp_path / "capture.csv", tmp_path / "run"
+    rows = []
+    for delay, suffix in [(0, ""), (1000, ".4"), (1020, ".0000000000001"), (1100, ".00")]:
+        rows.append(observation(
+            delay, available_timestamp_ms=f"{T0 + delay}{suffix}", book_update_id=42,
+        ))
+    pl.DataFrame(rows).write_csv(source)
+    analyze_file(source, target, horizons_s=(1,), max_match_lag_ms=100)
+    saved = pl.read_parquet(target / "signals.parquet")
+    assert saved["available_timestamp_ms"].to_list() == [T0, T0 + 1100]
+    outcomes = pl.read_parquet(target / "forward_outcomes.parquet")
+    assert outcomes["forward_match_lag_ms"].to_list() == [100, None]
+    config = json.loads((target / "analysis_config.json").read_text())
+    assert config["unverified_or_late_observations"] == 2
+    assert config["usable_observations"] == 2
+
+
+@pytest.mark.parametrize("field", [
+    "observed_timestamp_ms", "reference_timestamp_ms", "reference_lag_ms", "available_timestamp_ms",
+])
+def test_invalid_explicit_clock_never_falls_back_to_stream_id(tmp_path, field):
+    source, target = tmp_path / "capture.csv", tmp_path / "run"
+    row = observation(0, reference_timestamp_ms=T0, book_update_id=42)
+    row[field] = f"{row[field]}.0000000000001"
+    pl.DataFrame([row]).write_csv(source)
+    with pytest.raises(ValueError, match="No usable observations"):
+        analyze_file(source, target)
+    assert not target.exists()

@@ -27,6 +27,9 @@ NY = ZoneInfo("America/New_York")
 QUOTE_VALUES = ("bid", "ask", "mid", "basis_bps")
 EDGE_VALUES = ("long_convergence_bps", "short_convergence_bps", "gross_convergence_edge_bps")
 MARKET_VALUES = (*QUOTE_VALUES, *EDGE_VALUES)
+PAIR_CLOCKS = (
+    "observed_timestamp_ms", "available_timestamp_ms", "reference_timestamp_ms", "reference_lag_ms",
+)
 REQUIRED_COLUMNS = {
     "observed_timestamp_ms",
     "symbol",
@@ -166,15 +169,37 @@ def _freshness_bucket() -> pl.Expr:
     )
 
 
-def _known_at_sample(frame: pl.DataFrame) -> pl.Expr:
-    observed = pl.col("observed_timestamp_ms")
-    legacy = pl.lit(None, dtype=pl.Int64)
+def _whole_ms(name: str) -> pl.Expr:
+    # Casting a float to Int64 truncates it. Validate the original decimal text instead.
+    return (
+        pl.col(name).cast(pl.String).str.strip_chars()
+        .str.extract(r"^[+]?([0-9]+)(?:[.]0+)?$", 1)
+        .cast(pl.Int64, strict=False)
+    )
+
+
+def _verified_samples(frame: pl.DataFrame) -> pl.DataFrame:
+    """Keep only pairs known at sampling, before choosing entries or exits."""
+    _require_columns(frame)
+    clocks = {name: _whole_ms(name) for name in PAIR_CLOCKS if name in frame.columns}
+    observed = clocks["observed_timestamp_ms"]
+    lag = clocks["reference_lag_ms"]
+    legacy = pl.lit(False)
     if "book_update_id" in frame.columns:
-        legacy = pl.when(pl.col("book_update_id").is_not_null()).then(observed)
-    available = legacy
-    if "available_timestamp_ms" in frame.columns:
-        available = pl.coalesce(pl.col("available_timestamp_ms").cast(pl.Int64), legacy)
-    return (available <= observed).fill_null(False)
+        legacy = pl.col("book_update_id").is_not_null()
+    known = legacy
+    if "available_timestamp_ms" in clocks:
+        # Only an absent receipt can use the legacy stream rule. An invalid
+        # explicit value must not become a null that enables this fallback.
+        known = (
+            pl.when(pl.col("available_timestamp_ms").is_null())
+            .then(legacy)
+            .otherwise(clocks["available_timestamp_ms"] <= observed)
+        )
+    valid = known & (observed > 0) & lag.is_not_null()
+    if "reference_timestamp_ms" in clocks:
+        valid &= (observed - clocks["reference_timestamp_ms"]) == lag
+    return frame.lazy().filter(valid).with_columns(**clocks).collect()
 
 
 def _finite_values(columns: tuple[str, ...]) -> pl.Expr:
@@ -188,7 +213,16 @@ def prepare_signals(
     max_reference_lag_ms: int | None = None,
 ) -> pl.DataFrame:
     """Validate, clean and enrich collected observations for research."""
-    _require_columns(frame)
+    return _prepare_verified_signals(
+        _verified_samples(frame),
+        max_event_age_ms=max_event_age_ms,
+        max_reference_lag_ms=max_reference_lag_ms,
+    )
+
+
+def _prepare_verified_signals(
+    frame: pl.DataFrame, *, max_event_age_ms: int | None, max_reference_lag_ms: int | None,
+) -> pl.DataFrame:
     # CSV inference can give an entirely blank numeric column a string dtype.
     schema = frame.schema
     text_values = [name for name in MARKET_VALUES if schema[name] == pl.String]
@@ -196,10 +230,7 @@ def prepare_signals(
         frame = frame.with_columns(pl.col(text_values).cast(pl.Float64))
 
     cleaned = frame.filter(
-        _known_at_sample(frame)
-        & _finite_values(MARKET_VALUES)
-        & (pl.col("observed_timestamp_ms") > 0)
-        & (pl.col("reference_lag_ms") >= 0)
+        _finite_values(MARKET_VALUES)
         & (pl.col("book_age_ms") >= 0)
         & (pl.col("reference_receive_age_ms") >= 0)
         & (pl.col("bid") > 0)
@@ -411,12 +442,18 @@ def analyze_file(
     if not source.exists():
         raise FileNotFoundError(source)
 
-    raw = pl.read_csv(source)
-    signals = prepare_signals(
-        raw,
+    # CSV inference can erase tiny fractions before the availability check.
+    raw = pl.read_csv(source, schema_overrides=dict.fromkeys(PAIR_CLOCKS, pl.String))
+    input_count = raw.height
+    verified = _verified_samples(raw)
+    unverified_count = input_count - verified.height
+    del raw
+    signals = _prepare_verified_signals(
+        verified,
         max_event_age_ms=max_event_age_ms,
         max_reference_lag_ms=max_reference_lag_ms,
     )
+    del verified
     if signals.is_empty():
         raise ValueError("No usable observations remain after checking capture availability and cleaning")
 
@@ -487,8 +524,8 @@ def analyze_file(
         json.dumps(
             {
                 "input": str(source),
-                "input_observations": raw.height,
-                "unverified_or_late_observations": raw.select((~_known_at_sample(raw)).sum()).item(),
+                "input_observations": input_count,
+                "unverified_or_late_observations": unverified_count,
                 "usable_observations": signals.height,
                 "horizons_s": horizons_s,
                 "max_event_age_ms": max_event_age_ms,
