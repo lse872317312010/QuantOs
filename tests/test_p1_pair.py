@@ -211,7 +211,7 @@ def test_report_distinguishes_missing_and_rejected_inputs(probe, tmp_path, capsy
 def test_report_keeps_io_failure_without_disclosing_local_path(
     probe, tmp_path, capsys, monkeypatch
 ):
-    def fail(folder):
+    def fail(folder, *, check_page):
         raise OSError(f"read failed in {folder}")
 
     monkeypatch.setattr(probe, "verify", fail)
@@ -221,3 +221,76 @@ def test_report_keeps_io_failure_without_disclosing_local_path(
     report = json.loads(output.out)
     assert report["exit_code"] == 1 and report["result"] is None
     assert report["error"] == {"type": "OSError"}
+
+
+@pytest.fixture
+def page(probe, tmp_path, pair, monkeypatch):
+    db, _ = pair
+    archive = fomc.FomcArchive(AnalyticalCatalog(db))
+    body = archive.as_of(probe.URI, probe.CUTOFF).raw_body
+    prefix = "审计副本\r\n".encode()
+    data = prefix + body + b"\r\nprivate footer"
+    path = tmp_path / "statement.html"
+    path.write_bytes(data)
+    monkeypatch.setattr(probe, "PAGE_SIZE", len(data))
+    monkeypatch.setattr(probe, "PAGE_SHA", sha256(data).hexdigest())
+    monkeypatch.setattr(probe, "BODY_START", len(prefix))
+    monkeypatch.setattr(probe, "BODY_END", len(prefix) + len(body))
+    return path
+
+
+def test_page_replay_checks_original_byte_range_without_exporting_text(
+    probe, tmp_path, page, capsys,
+):
+    before = {p: p.read_bytes() for p in tmp_path.iterdir()}
+    assert probe.main(["--report", "--check-page", str(tmp_path)]) == 0
+    output = capsys.readouterr()
+    assert not output.err
+    assert all(value not in output.out for value in ("private footer", "Fixture", str(tmp_path)))
+    statement = json.loads(output.out)["result"]["statement"]
+    assert statement["source_page"] == {
+        "sha256": sha256(page.read_bytes()).hexdigest(),
+        "size_bytes": page.stat().st_size,
+        "body_start": probe.BODY_START,
+        "body_end_exclusive": probe.BODY_END,
+        "attribution": fomc.ATTRIBUTION,
+        "license_uri": fomc.LICENSE_URI,
+    }
+    assert set(statement["paragraph_ids"]) == {"1", "2", "5"}
+    assert {p: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize("damage", ["append", "truncate", "outside", "offset", "body"])
+def test_page_or_slice_mismatch_cannot_be_reported_as_a_verified_pair(
+    probe, tmp_path, page, capsys, monkeypatch, damage,
+):
+    data = page.read_bytes()
+    if damage == "append":
+        page.write_bytes(data + b"x")
+    elif damage == "truncate":
+        page.write_bytes(data[:-1])
+    elif damage == "outside":
+        page.write_bytes(data[:-1] + b"!")
+    elif damage == "offset":
+        monkeypatch.setattr(probe, "BODY_START", probe.BODY_START + 1)
+        monkeypatch.setattr(probe, "BODY_END", probe.BODY_END + 1)
+    else:
+        # An independently pinned page still has to match the actual archive bytes.
+        changed = data.replace(b"Fixture 1", b"Fixture X")
+        page.write_bytes(changed)
+        monkeypatch.setattr(probe, "PAGE_SHA", sha256(changed).hexdigest())
+    assert probe.main(["--report", "--check-page", str(tmp_path)]) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["error"]["type"] == "PageMismatch"
+    assert report["result"] is None
+
+
+def test_page_audit_is_explicit_and_never_substitutes_for_missing_input(
+    probe, tmp_path, pair, capsys,
+):
+    assert "source_page" not in probe.verify(tmp_path)["statement"]
+    assert probe.main(["--check-page", "--report", str(tmp_path)]) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["error"] == {"type": "MissingOriginals", "missing": ["statement.html"]}
+    assert report["result"] is None
+    assert not (tmp_path / "statement.html").exists()

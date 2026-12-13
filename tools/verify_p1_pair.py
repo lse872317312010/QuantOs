@@ -16,9 +16,13 @@ from probe_p2_graphiti import BODY_SHA, PUBLISHED, TICK, URI
 from bstocks_alpha.data_plane import BOOK_SOURCE_ID, REFERENCE_SOURCE_ID, register_basis_csv
 from quantos.data import AnalyticalCatalog, DataQualityState, SnapshotBuilder, SnapshotSourceQuery
 from quantos.data.catalog import SourceAvailabilityError
-from quantos.data.fomc import FomcArchive
+from quantos.data.fomc import FomcArchive, StatementVersion
 from quantos.evidence.fomc import FomcStatementEvidenceProvider
 
+# Original response and zero-based, half-open byte range from p1-fomc-provenance.md.
+PAGE_SHA = "59c21dc7b8ee70bfdd9ef9de8a15b540fa7401bfd9a4379758f9926f3dc7ca1b"
+PAGE_SIZE = 83_055
+BODY_START, BODY_END = 71_540, 72_722
 CSV_SHA = "d1544d946fe1c173daa72be4017b6e816cb914c8b24da1d5c22fe31aa142ca58"
 CSV_SIZE = 576
 SEEN = datetime.fromisoformat("2026-11-30T02:36:09.263470Z")
@@ -37,7 +41,29 @@ QUERIES = (
 )
 
 
-def _statement(archive: FomcArchive) -> dict:
+class PageMismatch(ValueError):
+    """The local audit copy cannot establish the documented body location."""
+
+
+def _check_page(path: Path, version: StatementVersion) -> dict:
+    # Use one bounded binary read. Never render the page, follow links or copy it to disk.
+    with path.open("rb") as stream:
+        data = stream.read(PAGE_SIZE + 1)
+    if len(data) != PAGE_SIZE or sha256(data).hexdigest() != PAGE_SHA:
+        raise PageMismatch("unexpected statement.html size or SHA-256")
+    if data[BODY_START:BODY_END] != version.raw_body:
+        raise PageMismatch("statement.html byte range differs from the archived statement")
+    return {
+        "sha256": PAGE_SHA,
+        "size_bytes": PAGE_SIZE,
+        "body_start": BODY_START,
+        "body_end_exclusive": BODY_END,
+        "attribution": version.attribution,
+        "license_uri": version.license_uri,
+    }
+
+
+def _statement(archive: FomcArchive, page: Path | None = None) -> dict:
     try:
         archive.as_of(URI, RECORDED - TICK)
     except SourceAvailabilityError as error:
@@ -62,7 +88,7 @@ def _statement(archive: FomcArchive) -> dict:
         link = FomcStatementEvidenceProvider(archive, URI, number).evidence_link(CUTOFF)
         if link.evidence_id != expected or link.content_sha256 != BODY_SHA:
             raise ValueError(f"citation mismatch at paragraph {number}")
-    return {
+    statement = {
         "uri": URI,
         "version": version.version_id,
         "published_at": version.published_at.isoformat(),
@@ -72,6 +98,9 @@ def _statement(archive: FomcArchive) -> dict:
         "extraction": version.extraction_version,
         "paragraph_ids": CITATIONS,
     }
+    if page is not None:
+        statement["source_page"] = _check_page(page, version)
+    return statement
 
 
 def _market(catalog: AnalyticalCatalog) -> dict:
@@ -120,11 +149,12 @@ class MissingOriginals(ValueError):
         super().__init__("missing originals: " + ", ".join(names))
 
 
-def verify(folder: Path) -> dict:
+def verify(folder: Path, *, check_page: bool = False) -> dict:
     """Use only the trusted, closed original archive and the exact pinned CSV."""
     database = folder / "statements.duckdb"
     source = folder / "live_snapshot.csv"
-    missing = [path.name for path in (database, source) if not path.is_file()]
+    page = folder / "statement.html" if check_page else None
+    missing = [p.name for p in (database, source, page) if p is not None and not p.is_file()]
     if missing:
         raise MissingOriginals(missing)
     with source.open("rb") as stream:
@@ -148,7 +178,7 @@ def verify(folder: Path) -> dict:
             or before.st_size != after.st_size
         ):
             raise ValueError("statement archive changed during copy")
-        statement = _statement(FomcArchive(AnalyticalCatalog(copy)))
+        statement = _statement(FomcArchive(AnalyticalCatalog(copy)), page)
         capture = root / "capture.csv"
         capture.write_bytes(data)
         catalog = AnalyticalCatalog(root / "market.duckdb")
@@ -164,12 +194,12 @@ def verify(folder: Path) -> dict:
     }
 
 
-def measured_replay(folder: Path) -> tuple[int, dict]:
+def measured_replay(folder: Path, *, check_page: bool = False) -> tuple[int, dict]:
     """Measure one offline attempt, including failed checks and temporary cleanup."""
     wall_start = perf_counter_ns()
     cpu_start = process_time_ns()
     try:
-        result = verify(folder)
+        result = verify(folder, check_page=check_page)
     except (ValueError, OSError, duckdb.Error) as exc:
         # Only expose fixed input names and the error class in shareable diagnostics.
         error = {"type": type(exc).__name__}
@@ -202,13 +232,17 @@ def main(argv=None) -> int:
         "--report", action="store_true",
         help="emit JSON with offline wall and CPU times even for failed checks",
     )
+    parser.add_argument(
+        "--check-page", action="store_true",
+        help="also compare the original local statement.html byte range with the archive",
+    )
     args = parser.parse_args(argv)
     if args.report:
-        code, report = measured_replay(args.folder)
+        code, report = measured_replay(args.folder, check_page=args.check_page)
         print(json.dumps(report, indent=2))
         return code
     try:
-        print(json.dumps(verify(args.folder), indent=2))
+        print(json.dumps(verify(args.folder, check_page=args.check_page), indent=2))
     except ValueError as exc:
         parser.error(str(exc))
     return 0
