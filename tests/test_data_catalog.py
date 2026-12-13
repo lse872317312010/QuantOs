@@ -85,3 +85,14 @@ def test_catalog_rejects_dynamic_sql_identifiers(tmp_path: Path) -> None:
             as_of=datetime(2026, 10, 4, tzinfo=UTC),
             timestamp_column="ts_event; DROP TABLE x",
         )
+
+
+@pytest.mark.parametrize("pin", [None, "z" * 64, "", 1])
+def test_invalid_pin_never_falls_back_to_an_unchecked_read(tmp_path, pin):
+    from quantos.data.catalog import SourceAvailabilityError
+
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    source = DataSource("test", "local", "quotes", "parquet", metadata={"parquet_sha256": pin})
+    with pytest.raises(SourceAvailabilityError, match="invalid Parquet SHA-256"):
+        catalog.register_source(source, parquet_path=tmp_path / "quotes.parquet")
+    assert not catalog.list_sources()

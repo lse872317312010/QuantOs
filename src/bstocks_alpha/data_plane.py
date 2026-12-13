@@ -21,7 +21,7 @@ def _sha256(path: Path) -> str:
         return file_digest(handle, "sha256").hexdigest()
 
 
-def _publish_parquet(staged: Path, target: Path) -> Path:
+def _publish_parquet(staged: Path, target: Path) -> tuple[Path, str]:
     """Publish without replacing an existing artifact, even on competing imports."""
     digest = _sha256(staged)
     published = target / f"{staged.stem}-{digest}.parquet"
@@ -34,7 +34,7 @@ def _publish_parquet(staged: Path, target: Path) -> Path:
             raise ValueError(f"{published.name} is not a regular Parquet file") from None
         if _sha256(published) != digest:
             raise ValueError(f"Parquet SHA-256 mismatch: {published.name}") from None
-    return published
+    return published, digest
 
 
 def register_basis_csv(
@@ -171,8 +171,8 @@ def register_basis_csv(
             """
         ).fetchall()
 
-        book_path = _publish_parquet(book_path, target)
-        reference_path = _publish_parquet(reference_path, target)
+        book_path, book_digest = _publish_parquet(book_path, target)
+        reference_path, reference_digest = _publish_parquet(reference_path, target)
 
     with catalog.transaction() as connection:
         for instrument_id, symbol, base_asset, underlying in instruments:
@@ -199,7 +199,11 @@ def register_basis_csv(
                 source_type="parquet",
                 expected_interval_s=1.0,
                 description="Best bid/ask observations extracted from paired bStocks collection.",
-                metadata={"availability_column": "ts_available", "sequence_column": "capture_sequence"},
+                metadata={
+                    "availability_column": "ts_available",
+                    "sequence_column": "capture_sequence",
+                    "parquet_sha256": book_digest,
+                },
             ),
             parquet_path=book_path.resolve(),
             connection=connection,
@@ -212,7 +216,11 @@ def register_basis_csv(
                 source_type="parquet",
                 expected_interval_s=1.0,
                 description="Reference-price observations extracted from paired bStocks collection.",
-                metadata={"availability_column": "ts_available", "sequence_column": "capture_sequence"},
+                metadata={
+                    "availability_column": "ts_available",
+                    "sequence_column": "capture_sequence",
+                    "parquet_sha256": reference_digest,
+                },
             ),
             parquet_path=reference_path.resolve(),
             connection=connection,

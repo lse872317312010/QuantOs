@@ -107,9 +107,22 @@ both sources. Preserve conflicting files and retry from the original CSV in a fr
 The [recovery tests](../../tests/test_bstocks_data_plane.py) include readable files from a
 different capture with identical timestamps.
 
-This check applies at publication. It cannot repair a damaged file already in use or detect
-changes made after verification. Keep published files immutable. Existing fixed-name files
-and older catalogs retain their recorded paths.
+New bStocks registrations also store the staged digest in each source's
+`parquet_sha256` metadata. For these sources, `query_as_of` streams the entire local file
+through SHA-256 before each query, including snapshot and health reads. This adds one
+full sequential read per queried source, even for a single timestamp. The catalog checks
+file identity, size and modification/change timestamps again before returning rows.
+Use absolute local paths without DuckDB glob characters (`*`, `?`, `[`) and regular files.
+A missing file, symbolic link, digest mismatch or detected change makes that source
+unavailable. The other source remains visible and the existing data quality veto applies.
+
+Keep published files immutable. These checks require a trusted catalog and local directory.
+They cannot prove source authenticity or detect every concurrent change, such as swapping
+a path and restoring it between checks. No automatic repair occurs. Sources without the
+metadata, including older content-addressed registrations, keep their previous read
+behavior. Re-import the original CSV into a fresh catalog and directory to enable digest
+checks. Do not derive a trusted digest from suspect files.
+
 To apply the full-precision availability rule to previously registered captures, re-import
 the original CSV in a fresh catalog and directory. This preserves prior Parquet versions
 and the historical reports that reference them.
