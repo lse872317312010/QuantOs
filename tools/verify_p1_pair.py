@@ -14,10 +14,12 @@ import duckdb
 from probe_p2_graphiti import BODY_SHA, PUBLISHED, TICK, URI
 
 from bstocks_alpha.data_plane import BOOK_SOURCE_ID, REFERENCE_SOURCE_ID, register_basis_csv
+from quantos.contracts import EvidenceDomain
 from quantos.data import AnalyticalCatalog, DataQualityState, SnapshotBuilder, SnapshotSourceQuery
 from quantos.data.catalog import SourceAvailabilityError
 from quantos.data.fomc import FomcArchive, StatementVersion
 from quantos.evidence.fomc import FomcStatementEvidenceProvider
+from quantos.learning import EvidenceLink, EvidenceRole, KnowledgeKind
 
 # Original response and zero-based, half-open byte range from p1-fomc-provenance.md.
 PAGE_SHA = "59c21dc7b8ee70bfdd9ef9de8a15b540fa7401bfd9a4379758f9926f3dc7ca1b"
@@ -33,6 +35,13 @@ CITATIONS = {
     1: "cf471d26fc1bca00df5b51c0c52f594d4d08c946307349a68837d3a231db2b8c",
     2: "a5464a08efbd328c1577c930bdf146201d4220dc35da083b338e350884a74a9e",
     5: "fd2b7d338180fc02a18c2d0144ffcc132b981944e08dfa609eeef5ecad33d866",
+}
+# UTF-8 digests of the three normalized paragraphs in the existing P1 review copy.
+# Citation IDs alone cannot detect changed extraction under an unchanged version tag.
+PARAGRAPH_SHA = {
+    1: "99242f3967b5219094d6b337ff9b752113a920b4362f19d71c5dd85608829b18",
+    2: "2158ec42ca724b62b84fe7b2c560420a1895f0f22577cc63457571df0aef04b1",
+    5: "7ed589c304d5cbde26cd20f77762f3b5c4352099352e248360821202155813b0",
 }
 EXPECTED = {"bid": 734.89, "ask": 734.92, "reference_price": 735.04}
 QUERIES = (
@@ -63,6 +72,62 @@ def _check_page(path: Path, version: StatementVersion) -> dict:
     }
 
 
+def _check_paragraphs(
+    archive: FomcArchive, version: StatementVersion, cutoff: datetime,
+) -> dict[int, str]:
+    """Compare the active review evidence with the archive and the pinned P1 text."""
+    digests = {}
+    for number in (1, 2, 5):
+        provider = FomcStatementEvidenceProvider(archive, URI, number)
+        link = provider.evidence_link(cutoff)
+        text = version.paragraph(number)
+        digest = sha256(text.encode("utf-8")).hexdigest()
+        expected = EvidenceLink(
+            evidence_id=CITATIONS[number],
+            source_uri=version.canonical_uri,
+            source_family=version.source_family,
+            content_sha256=version.version_id,
+            published_at=version.published_at,
+            first_seen_at=version.first_seen_at,
+            recorded_at=version.recorded_at,
+            kind=KnowledgeKind.OBSERVATION,
+            role=EvidenceRole.CONTEXT,
+        )
+        if digest != PARAGRAPH_SHA[number] or link != expected:
+            raise ValueError(f"citation or text mismatch at paragraph {number}")
+
+        rows = provider.collect_evidence(instrument="FOMC", as_of=cutoff, context={})
+        if len(rows) != 1:
+            raise ValueError(f"expected one observation at paragraph {number}")
+        row = rows[0]
+        metadata = {
+            "evidence_id": link.evidence_id,
+            "canonical_uri": link.source_uri,
+            "source_family": link.source_family,
+            "version_id": link.content_sha256,
+            "paragraph_number": number,
+            "extraction_version": version.extraction_version,
+            "published_at": link.published_at.isoformat(),
+            "first_seen_at": link.first_seen_at.isoformat(),
+            "recorded_at": link.recorded_at.isoformat(),
+            "available_at": link.available_at.isoformat(),
+            "kind": link.kind.value,
+            "role": link.role.value,
+        }
+        if (
+            row.summary != text
+            or row.domain != EvidenceDomain.EVENT
+            or row.directional_score != 0
+            or row.source != link.source_family
+            or row.observed_at != link.published_at
+            or row.available_at != link.available_at
+            or any(row.metadata.get(k) != v for k, v in metadata.items())
+        ):
+            raise ValueError(f"review evidence mismatch at paragraph {number}")
+        digests[number] = digest
+    return digests
+
+
 def _statement(archive: FomcArchive, page: Path | None = None) -> dict:
     try:
         archive.as_of(URI, RECORDED - TICK)
@@ -84,10 +149,6 @@ def _statement(archive: FomcArchive, page: Path | None = None) -> dict:
         or archive.as_of(URI, RECORDED) != version
     ):
         raise ValueError("unexpected active statement or clock")
-    for number, expected in CITATIONS.items():
-        link = FomcStatementEvidenceProvider(archive, URI, number).evidence_link(CUTOFF)
-        if link.evidence_id != expected or link.content_sha256 != BODY_SHA:
-            raise ValueError(f"citation mismatch at paragraph {number}")
     statement = {
         "uri": URI,
         "version": version.version_id,
@@ -97,6 +158,7 @@ def _statement(archive: FomcArchive, page: Path | None = None) -> dict:
         "available_at": version.available_at.isoformat(),
         "extraction": version.extraction_version,
         "paragraph_ids": CITATIONS,
+        "paragraph_sha256": _check_paragraphs(archive, version, CUTOFF),
     }
     if page is not None:
         statement["source_page"] = _check_page(page, version)

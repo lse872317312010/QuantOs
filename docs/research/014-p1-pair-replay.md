@@ -18,6 +18,49 @@ python tools/verify_p1_pair.py data/p1-fomc
 - 对 576 字节 CSV 核对完整 SHA-256，使用通过校验的同一份字节重建两路行情。回读盘口、参考价两项登记，逐一核对其 `capture_sha256` 与原始 CSV 的固定摘要。任一缺失或不符均停止复验，即使报价相同。采样前一微秒应无观测。采样瞬间和共同截止点均应读出 SPYBUSDT 买一 734.89、卖一 734.92 和参考价 735.04。共同截止点两路新鲜度应为 0.151 秒、1.301 秒。固定输入再推进 30 秒，两路应均陈旧，不能据此诊断断流。
 - 成功时标准输出为 JSON。保留运行提交、输出或失败记录。输出中的 Parquet 文件名含本次重建摘要，随 DuckDB 版本或写出方式可能变化，不冒充原始 Parquet。测试只用临时合成数据，见[失败与边界用例](../../tests/test_p1_pair.py)。
 
+## 核对审阅时读取的三段文字
+
+引用 ID 由来源 URI、正文版本、段号和提取版本生成。同一版本号下若段落提取行为改变，ID 仍可能相同。普通模式和报告模式都会在已有正文及时间核验后，重读第 1、2、5 段，逐段核对以下内容。
+
+- 对 `fomc-html-paragraph-v1` 提取的完整段落按 UTF-8 计算 SHA-256，不追加换行，不再次折叠空白。基准来自[私有研究台](https://quantos-research-desk.lse87231731.chatgpt.site/#roadmap/P1)已存的三段审阅文字，对应[美联储理事会的同一份声明正文](../architecture/p1-fomc-provenance.md)。这份副本仅用于文字对照，不作原始响应文件或独立来源。
+- 在共同截止点分别调用 `evidence_link` 和 `collect_evidence`。每段必须恰有一条背景观察，文字与归档段落完全一致，引用、版本、段号、来源和时钟必须对应。错位、缺失或重复均阻断联读。
+- 成功时 `statement.paragraph_sha256` 按段号列出实测摘要，可逐项对照 `paragraph_ids`。报告模式在 `result.statement` 中读取。报告不包含段落原文或本地库路径。
+
+2026-12-13，以已核过正文摘要的 1,182 字节研究台副本，在临时库按新时钟单独核验三个段落的证据输出，均相符。未复用旧时钟、未联读行情。文字一致只能说明处理结果可复现，仍须人工对照原文判断事实。
+
+仅复验上面的文字对照时，可对已持有的获准正文副本运行以下命令。该次临时归档的可用时刻为 2026-12-13T14:43:45.819146Z，提前一微秒不可读，重开后结果一致。重新运行会取得新的可用时刻。
+
+```bash
+PYTHONPATH=tools python - /path/to/p1-fomc-body.txt <<'PYTHON'
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from probe_p2_graphiti import load_inputs, TICK
+from quantos.data import AnalyticalCatalog
+from quantos.data.catalog import SourceAvailabilityError
+from quantos.data.fomc import FomcArchive
+from verify_p1_pair import _check_paragraphs
+
+with TemporaryDirectory() as tmp:
+    db = Path(tmp) / "review.duckdb"
+    archive = FomcArchive(AnalyticalCatalog(db))
+    (version,), _ = load_inputs(archive, Path(sys.argv[1]))
+    at = version.available_at
+    try:
+        _check_paragraphs(archive, version, at - TICK)
+    except SourceAvailabilityError as error:
+        if "no matching FOMC statement version" not in str(error):
+            raise
+    else:
+        raise ValueError("early observation")
+    result = _check_paragraphs(archive, version, at)
+    reopened = FomcArchive(AnalyticalCatalog(db))
+    if _check_paragraphs(reopened, version, at) != result:
+        raise ValueError("review changed after reopening")
+    print(at.isoformat(), result)
+PYTHON
+```
+
 ## 可选核对原页与归档正文
 
 仅当原件所在机器仍保有[采集时的本地审计副本](../architecture/p1-fomc-provenance.md) `statement.html` 时，在同一目录上运行以下命令。无需先跑普通模式。不要重新下载、拼接或上传页面。

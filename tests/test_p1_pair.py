@@ -1,6 +1,7 @@
 """Isolated synthetic inputs. Never exercise success using the real CSV pin."""
 
 import json
+from dataclasses import replace
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
@@ -39,6 +40,9 @@ def pair(probe, tmp_path, monkeypatch):
         for n in (1, 2, 5)
     }
     monkeypatch.setattr(probe, "CITATIONS", ids)
+    monkeypatch.setattr(probe, "PARAGRAPH_SHA", {
+        n: sha256(f"Fixture {n}".encode()).hexdigest() for n in ids
+    })
     csv = tmp_path / "live_snapshot.csv"
     csv.write_bytes(
         b"observed_timestamp_ms,symbol,base_asset,inferred_underlying_ticker,bid,ask,mid,"
@@ -73,6 +77,8 @@ def test_isolated_replay_keeps_originals_and_reports_both_ages(probe, tmp_path, 
     result = probe.verify(tmp_path)
     assert result["as_of"] == "2026-11-30T06:46:08.775000+00:00"
     assert set(result["statement"]["paragraph_ids"]) == {1, 2, 5}
+    assert result["statement"]["paragraph_sha256"] == probe.PARAGRAPH_SHA
+    assert "Fixture" not in json.dumps(result)
     assert result["market"]["values"] == {"bid": 10, "ask": 12, "reference_price": 11}
     assert result["market"]["freshness_s"] == {
         "binance.bstocks.book": 0.151,
@@ -295,3 +301,49 @@ def test_page_audit_is_explicit_and_never_substitutes_for_missing_input(
     assert report["error"] == {"type": "MissingOriginals", "missing": ["statement.html"]}
     assert report["result"] is None
     assert not (tmp_path / "statement.html").exists()
+
+
+@pytest.mark.parametrize("number", [1, 2, 5])
+def test_same_body_and_citation_do_not_mask_extraction_drift(
+    probe, tmp_path, pair, monkeypatch, number,
+):
+    paragraph = fomc.StatementVersion.paragraph
+
+    def shifted(version, n):
+        return paragraph(version, 3 if n == number else n)
+
+    monkeypatch.setattr(fomc.StatementVersion, "paragraph", shifted)
+    # The provider's ID depends on the extractor version, not its actual output.
+    archive = fomc.FomcArchive(AnalyticalCatalog(pair[0]))
+    provider = FomcStatementEvidenceProvider(archive, probe.URI, number)
+    assert provider.evidence_link(probe.CUTOFF).evidence_id == probe.CITATIONS[number]
+    with pytest.raises(ValueError, match=f"paragraph {number}"):
+        probe.verify(tmp_path)
+
+
+@pytest.mark.parametrize("damage", ["summary", "id", "time", "role", "missing", "duplicate"])
+def test_misleading_review_evidence_blocks_report_without_leaking_text(
+    probe, tmp_path, pair, monkeypatch, damage,
+):
+    collect = FomcStatementEvidenceProvider.collect_evidence
+
+    def altered(provider, **kwargs):
+        rows = collect(provider, **kwargs)
+        if provider.paragraph_number != 2:
+            return rows
+        row, = rows
+        if damage == "summary":
+            return (replace(row, summary="private wrong text"),)
+        if damage == "id":
+            return (replace(row, metadata={**row.metadata, "evidence_id": probe.CITATIONS[1]}),)
+        if damage == "role":
+            return (replace(row, metadata={**row.metadata, "role": "SUPPORTS"}),)
+        if damage == "time":
+            return (replace(row, available_at=probe.SEEN),)
+        return () if damage == "missing" else rows * 2
+
+    monkeypatch.setattr(FomcStatementEvidenceProvider, "collect_evidence", altered)
+    code, report = probe.measured_replay(tmp_path)
+    assert code == 2 and report["result"] is None
+    assert report["error"] == {"type": "ValueError"}
+    assert "private wrong text" not in json.dumps(report)
