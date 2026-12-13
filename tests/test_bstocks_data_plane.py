@@ -398,3 +398,107 @@ def test_same_bytes_through_symlink_are_not_a_stable_artifact(tmp_path):
         register_basis_csv(catalog, path, output_dir=output)
     assert alias.is_symlink()
     assert catalog.source_parquet_path(BOOK_SOURCE_ID) == str(book.resolve())
+
+
+@pytest.mark.parametrize("side", [0, 1], ids=["book", "reference"])
+def test_registered_parquet_replacement_is_isolated_at_read_time(tmp_path, side):
+    from quantos.data.catalog import SourceAvailabilityError
+    from quantos.evidence import DataQualityEvidenceProvider
+    from quantos.risk import DataQualityRiskProvider
+
+    path = tmp_path / "capture.csv"
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    write_capture(path, 30)
+    donor = register_basis_csv(catalog, path, output_dir=tmp_path / "other")
+    write_capture(path, 10)
+    active = register_basis_csv(catalog, path, output_dir=tmp_path / "active")
+    ids = (BOOK_SOURCE_ID, REFERENCE_SOURCE_ID)
+    fields = ("bid", "reference_price")
+    cutoff = datetime.fromtimestamp(CAPTURE_MS / 1000, UTC)
+    sources = tuple(
+        SnapshotSourceQuery(source, "ts_event", "instrument_id", (field,))
+        for source, field in zip(ids, fields, strict=True)
+    )
+    builder = SnapshotBuilder(AnalyticalCatalog(catalog.path))
+
+    def snapshot():
+        return builder.build("X.BINANCE", as_of=cutoff, sources=sources)
+
+    expected = {"bid": 10, "reference_price": 11}
+    assert snapshot().values == expected
+    # Same schema and timestamps, valid Parquet, different prices. No re-import.
+    active[side].write_bytes(donor[side].read_bytes())
+    damaged = snapshot()
+    assert damaged.values == {fields[1 - side]: expected[fields[1 - side]]}
+    assert damaged.source_ids == (ids[1 - side],)
+    assert damaged.quality[side].state is DataQualityState.UNAVAILABLE
+    assert damaged.quality[1 - side].state is DataQualityState.HEALTHY
+    reports = {q.source_id: q for q in catalog_health(catalog, as_of=cutoff)}
+    assert reports[ids[side]].state is DataQualityState.UNAVAILABLE
+    assert reports[ids[1 - side]].state is DataQualityState.HEALTHY
+    assert str(tmp_path) not in reports[ids[side]].issues[0]
+    with pytest.raises(SourceAvailabilityError, match="SHA-256"):
+        catalog.query_as_of(ids[side], as_of=cutoff, timestamp_column="ts_event")
+    context = {"snapshot": damaged}
+    evidence = DataQualityEvidenceProvider().collect_evidence(
+        instrument="X.BINANCE", as_of=cutoff, context=context,
+    )
+    assert DataQualityRiskProvider().assess(
+        instrument="X.BINANCE", as_of=cutoff, evidence=evidence, context=context,
+    ).blockers
+    register_basis_csv(catalog, path, output_dir=tmp_path / "recovered")
+    assert snapshot().values == expected
+    assert active[side].read_bytes() == donor[side].read_bytes()
+
+
+def test_glob_directory_cannot_redirect_verified_reads_or_replace_pair(tmp_path):
+    from quantos.data.catalog import SourceAvailabilityError
+
+    path = tmp_path / "capture.csv"
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    write_capture(path, 10)
+    active = register_basis_csv(catalog, path, output_dir=tmp_path / "original")
+    write_capture(path, 30)
+    with pytest.raises(SourceAvailabilityError, match="literal absolute"):
+        register_basis_csv(catalog, path, output_dir=tmp_path / "batch[1]")
+    ids = (BOOK_SOURCE_ID, REFERENCE_SOURCE_ID)
+    assert [catalog.source_parquet_path(i) for i in ids] == [str(p.resolve()) for p in active]
+
+
+@pytest.mark.parametrize("fault", ["missing", "symlink", "replaced-during-query"])
+def test_read_checks_pinned_file_identity(tmp_path, monkeypatch, fault):
+    from contextlib import contextmanager
+
+    from quantos.data.catalog import SourceAvailabilityError
+
+    path = tmp_path / "capture.csv"
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    write_capture(path, 10)
+    book, _ = register_basis_csv(catalog, path, output_dir=tmp_path / "active")
+    replacement = tmp_path / "replacement.parquet"
+    replacement.write_bytes(book.read_bytes())
+    if fault == "replaced-during-query":
+        connection = catalog.connection
+
+        @contextmanager
+        def swap_after_query(*args, **kwargs):
+            with connection(*args, **kwargs) as db:
+                yield db
+            replacement.replace(book)
+
+        # Resolve the registration before interleaving with the data query.
+        monkeypatch.setattr(catalog, "connection", swap_after_query)
+    else:
+        book.unlink()
+        if fault == "symlink":
+            try:
+                book.symlink_to(replacement)
+            except (NotImplementedError, PermissionError):
+                pytest.skip("symlink creation unavailable")
+    registered = AnalyticalCatalog(catalog.path).registered_sources()[BOOK_SOURCE_ID]
+    with pytest.raises(SourceAvailabilityError, match="Parquet") as exc:
+        catalog.query_as_of(
+            BOOK_SOURCE_ID, timestamp_column="ts_event",
+            as_of=datetime.fromtimestamp(CAPTURE_MS / 1000, UTC), registration=registered,
+        )
+    assert str(tmp_path) not in str(exc.value)
