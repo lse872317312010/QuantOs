@@ -48,6 +48,12 @@
 
 另 19 段未返回分组，含 7 月和 9 月的单方案反对票段。空结果不能推断一致通过。未识别集体行动或推断理由。冻结结构规则仍漏检 4 段，关键词仍误报 16 段。两套方法的任务不同，双方案结果不计入冻结评分。
 
+## 单方案与缺席逐人回归（2026-12-13，北京时间）
+
+在同一批已标注材料上新增独立入口 `parse_roll_call`，只核对整段列出的姓名、反对方案和明示缺席。扫描全部 21 段后，4 个表决段与上表一致，共 39 人次赞成、8 人次反对、1 人次缺席。其余 17 段均不返回名单。7 月第 5 段的共同偏好位于 `[263,415)`，Kugler 只计缺席。9 月第 5 段的单人偏好位于 `[305,429)`。10 月、12 月各两组，位置和引文 ID 如上。重开临时归档后逐段一致。原双方案入口仍只返回两组的段落。冻结规则及其漏检、误报记录不变。
+
+范围限于完整赞成名单、一至两组反对者和可选的单人缺席句。姓名按原文精确比较，不消解别名。不认识的句式、名单重叠、反对票单复数冲突均放弃整段，空结果不代表一致通过。未校验法定人数、独立身份或偏好理由。此为非盲回归，不用于独立评分或 P2 验收。
+
 ### 离线复验
 
 从研究台的 P2 检索复验页下载 `p2-fomc-2025-h2.zip`（SHA-256 为 `0c2ad53ba32636c30a967afc60016166d009547d43642252d5d16658c17e9f78`），核对后解压到仓库外。安装项目开发与研究依赖后，在仓库根目录将下方路径换成解压目录运行。只在临时库登记本次读入时刻，不恢复为历史可用时间。按原材料包逐段比较冻结输出和证据 ID，重开归档检查两次分组、时刻与位置是否一致。
@@ -60,7 +66,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from evaluate_p2_dissent import COHORT, ingest, project, score
-from probe_p2_vote_groups import inspect_vote
+from probe_p2_vote_groups import inspect_vote, parse_roll_call
 from quantos.data import AnalyticalCatalog
 from quantos.data.fomc import FomcArchive
 
@@ -83,19 +89,31 @@ with TemporaryDirectory() as tmp:
                 assert vote.link.evidence_id == row["id"]
                 assert vote.link.content_sha256 == v.version_id
                 assert vote.link.available_at == v.available_at
-                for group in vote.groups:
-                    clause = v.paragraph(n)[slice(*group.span)]
+                text = source.as_of(v.canonical_uri, v.available_at).paragraph(n)
+                roll = parse_roll_call(text)
+                groups = roll.groups if roll else ()
+                assert vote.groups == (groups if len(groups) == 2 else ())
+                for group in groups:
+                    clause = text[slice(*group.span)]
                     names, choice = clause.split(", who preferred ")
                     assert names == " and ".join(group.voters)
                     assert choice.removeprefix("to ") == group.preference
-                results.append(vote)
+                results.append((vote, roll))
         return results
 
     votes = scan(archive)
     assert votes == scan(FomcArchive(db))
     print("replayed", len(votes))
-    for vote in votes:
-        if vote.groups:
-            print(vote.link.source_uri, vote.paragraph, vote.link.evidence_id, vote.groups)
+    hits = [(vote, roll) for vote, roll in votes if roll]
+    assert [(v.link.source_uri, v.paragraph) for v, _ in hits] == [
+        (v.canonical_uri, n)
+        for v, case in zip(versions, COHORT, strict=True) for n in case.against
+    ]
+    counts = []
+    for vote, roll in hits:
+        dissent = sum(len(g.voters) for g in roll.groups)
+        counts.append((len(roll.supporters), dissent, len(roll.absent)))
+        print(vote.link.source_uri, vote.paragraph, vote.link.evidence_id, roll)
+    assert counts == [(9, 2, 1), (11, 1, 0), (10, 2, 0), (9, 3, 0)]
 PY
 ```

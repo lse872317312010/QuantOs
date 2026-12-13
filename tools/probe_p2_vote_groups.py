@@ -1,4 +1,4 @@
-"""Offline candidate for two dissent clauses. Never used by the frozen scorer."""
+"""Offline dissent and roll-call probes. Never used by the frozen scorer."""
 
 import re
 from dataclasses import dataclass
@@ -22,8 +22,9 @@ _SUPPORT = rf"{_SUPPORTER}(?:; {_SUPPORTER}){{0,10}}; and {_SUPPORTER}"
 # Only accept a complete paragraph. Never return a subset after a failed clause.
 _VOTE = re.compile(
     rf"(?:Voting for the monetary policy action were (?P<support>{_SUPPORT})\. )?"
-    rf"Voting against (?:the monetary policy|this) action were (?P<first>{_GROUP})[,;] "
-    rf"and (?P<second>{_GROUP})\."
+    rf"Voting against (?:the monetary policy|this) action (?P<verb>was|were) "
+    rf"(?P<first>{_GROUP})(?:[,;] and (?P<second>{_GROUP}))?\."
+    rf"(?: Absent and not voting was (?P<absent>{_NAME})\.)?"
 )
 
 
@@ -41,30 +42,53 @@ class VoteParagraph:
     groups: tuple[VoteGroup, ...]
 
 
-def parse_groups(text: str) -> tuple[VoteGroup, ...]:
-    """Empty means abstention, including negation, unknown wording or repeated names."""
+@dataclass(frozen=True)
+class RollCall:
+    supporters: tuple[str, ...]
+    groups: tuple[VoteGroup, ...]
+    absent: tuple[str, ...]
+
+
+def _parse(text: str) -> RollCall | None:
     if len(text.encode("utf-8")) > MAX_BYTES:
         raise ValueError("paragraph exceeds probe limit")
     match = _VOTE.fullmatch(text)
     if not match:
-        return ()
+        return None
     supporters = (
-        [item.split(",")[0] for item in re.split(r"; (?:and )?", match["support"])]
+        tuple(item.split(",")[0] for item in re.split(r"; (?:and )?", match["support"]))
         if match["support"]
-        else []
+        else ()
     )
-    seen = set(supporters)
-    if len(seen) != len(supporters):
-        return ()
+    absent = (match["absent"],) if match["absent"] else ()
     groups = []
     for key in ("first", "second"):
+        if match[key] is None:
+            continue
         names, preference = match[key].split(", who preferred ")
         voters = tuple(names.split(" and "))
-        if len(set(voters)) != len(voters) or seen.intersection(voters):
-            return ()
-        seen.update(voters)
         groups.append(VoteGroup(voters, preference.removeprefix("to "), match.span(key)))
-    return tuple(groups)
+    dissenters = tuple(name for group in groups for name in group.voters)
+    if (match["verb"] == "was") != (len(dissenters) == 1):
+        return None
+    names = supporters + dissenters + absent
+    if len(set(names)) != len(names):
+        return None
+    return RollCall(supporters, tuple(groups), absent)
+
+
+def parse_groups(text: str) -> tuple[VoteGroup, ...]:
+    """Preserve the original two-clause experiment, including its abstentions."""
+    roll = _parse(text)
+    if roll is None or len(roll.groups) != 2 or roll.absent:
+        return ()
+    return roll.groups
+
+
+def parse_roll_call(text: str) -> RollCall | None:
+    """Require a supporter list and one or two complete dissent clauses."""
+    roll = _parse(text)
+    return roll if roll and roll.supporters else None
 
 
 def inspect_vote(archive: FomcArchive, uri: str, cutoff: datetime, paragraph: int) -> VoteParagraph:
