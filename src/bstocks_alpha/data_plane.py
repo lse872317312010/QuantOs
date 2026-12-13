@@ -21,6 +21,13 @@ def _sha256(path: Path) -> str:
         return file_digest(handle, "sha256").hexdigest()
 
 
+def _capture_identity(path: Path) -> tuple[int, ...]:
+    info = path.stat()
+    if not S_ISREG(info.st_mode):
+        raise ValueError("expected a regular CSV capture")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def _publish_parquet(staged: Path, target: Path) -> tuple[Path, str]:
     """Publish without replacing an existing artifact, even on competing imports."""
     digest = _sha256(staged)
@@ -49,9 +56,12 @@ def register_basis_csv(
     (an all-zero fractional part is allowed). A malformed age aborts both
     exports and leaves any previously registered pair in place.
     """
-    source = Path(csv_path)
-    if not source.exists():
-        raise FileNotFoundError(source)
+    # DuckDB expands globs even when a file with the literal name exists.
+    source = Path(csv_path).absolute()
+    if any(c in str(source) for c in "*?["):
+        raise ValueError("expected one literal CSV path without glob characters")
+    before = _capture_identity(source)
+    capture_digest = _sha256(source)
 
     target = Path(output_dir)
     target.mkdir(parents=True, exist_ok=True)
@@ -121,6 +131,9 @@ def register_basis_csv(
             """,
             [str(source), csv_types],
         )
+        # All subsequent exports use only the materialized table.
+        if _capture_identity(source) != before:
+            raise ValueError("CSV capture changed during import")
         con.execute(
             """
             COPY (
@@ -202,6 +215,7 @@ def register_basis_csv(
                 metadata={
                     "availability_column": "ts_available",
                     "sequence_column": "capture_sequence",
+                    "capture_sha256": capture_digest,
                     "parquet_sha256": book_digest,
                 },
             ),
@@ -219,6 +233,7 @@ def register_basis_csv(
                 metadata={
                     "availability_column": "ts_available",
                     "sequence_column": "capture_sequence",
+                    "capture_sha256": capture_digest,
                     "parquet_sha256": reference_digest,
                 },
             ),

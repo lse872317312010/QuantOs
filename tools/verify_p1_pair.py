@@ -73,6 +73,11 @@ def _statement(archive: FomcArchive) -> dict:
 
 
 def _market(catalog: AnalyticalCatalog) -> dict:
+    registrations = catalog.registered_sources()
+    for query in QUERIES:
+        entry = registrations.get(query.source_id)
+        if entry is None or entry.source.metadata.get("capture_sha256") != CSV_SHA:
+            raise ValueError(f"unexpected capture SHA-256 for {query.source_id}")
     builder = SnapshotBuilder(catalog)
 
     def snapshot(at):
