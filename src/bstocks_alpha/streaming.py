@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
+import math
 import os
 import time
+from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
 from typing import Any
+from urllib.parse import urlsplit
 
 from binance_sdk_spot.spot import (
     SPOT_WS_STREAMS_PROD_URL,
@@ -17,6 +21,7 @@ from binance_sdk_spot.spot import (
     Spot,
 )
 
+from .binance_market import public_spot_client
 from .dataset import append_snapshot_csv
 from .scanner import summarize
 from .snapshot import BasisObservation, _observation
@@ -41,43 +46,112 @@ class _ReferenceState:
     received_timestamp_ms: int
 
 
+def _sequence(value: Any) -> int:
+    """Parse a nonnegative integer without rounding or truncating a key."""
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        return int(value)
+    if type(value) is int and value >= 0:
+        return value
+    raise ValueError("invalid sequence key")
+
+
+def _price(value: Any) -> float:
+    if isinstance(value, bool):
+        raise TypeError("invalid price")
+    price = float(value)
+    if not math.isfinite(price) or price <= 0:
+        raise ValueError("invalid price")
+    return price
+
+
 class LiveBasisState:
     """Pair the latest official bookTicker and referencePrice events per symbol."""
 
     def __init__(self) -> None:
         self._books: dict[str, _BookState] = {}
         self._references: dict[str, _ReferenceState] = {}
+        self._book_counts: Counter[str] = Counter()
+        self._reference_counts: Counter[str] = Counter()
 
     @staticmethod
     def _now_ms() -> int:
         return int(time.time() * 1000)
 
     def on_book(self, data: Any, received_timestamp_ms: int | None = None) -> None:
+        self._book_counts[self._apply_book(data, received_timestamp_ms)] += 1
+
+    def _apply_book(self, data: Any, received_timestamp_ms: int | None) -> str:
+        received = self._now_ms() if received_timestamp_ms is None else received_timestamp_ms
         symbol = getattr(data, "s", None)
         bid = getattr(data, "b", None)
         ask = getattr(data, "a", None)
-        if symbol is None or bid is None or ask is None:
-            return
+        if not isinstance(symbol, str) or not symbol.strip() or bid is None or ask is None:
+            return "missing_field"
+        key = symbol.upper()
+        update_id = getattr(data, "u", None)
+        try:
+            bid, ask = _price(bid), _price(ask)
+            if update_id is not None:
+                update_id = _sequence(update_id)
+        except (ValueError, TypeError, OverflowError):
+            return "invalid_value"
+        if ask < bid:
+            return "invalid_value"
 
-        self._books[str(symbol).upper()] = _BookState(
-            bid=float(bid),
-            ask=float(ask),
-            update_id=getattr(data, "u", None),
-            received_timestamp_ms=received_timestamp_ms or self._now_ms(),
-        )
+        previous = self._books.get(key)
+        if previous is not None:
+            if received < previous.received_timestamp_ms:
+                return "clock_rollback"
+            if previous.update_id is not None:
+                if update_id is None:
+                    return "missing_update_id"
+                if update_id < previous.update_id:
+                    return "out_of_order"
+                if update_id == previous.update_id:
+                    return "duplicate" if (bid, ask) == (previous.bid, previous.ask) else "conflict"
+        self._books[key] = _BookState(bid, ask, update_id, received)
+        return "accepted"
 
     def on_reference(self, data: Any, received_timestamp_ms: int | None = None) -> None:
+        self._reference_counts[self._apply_reference(data, received_timestamp_ms)] += 1
+
+    def _apply_reference(self, data: Any, received_timestamp_ms: int | None) -> str:
+        received = self._now_ms() if received_timestamp_ms is None else received_timestamp_ms
         symbol = getattr(data, "s", None)
         price = getattr(data, "r", None)
-        valid_timestamp_ms = getattr(data, "t", None)
-        if symbol is None or price is None or valid_timestamp_ms is None:
-            return
+        valid_at = getattr(data, "t", None)
+        if not isinstance(symbol, str) or not symbol.strip() or price is None or valid_at is None:
+            return "missing_field"
+        key = symbol.upper()
+        try:
+            price, valid_at = _price(price), _sequence(valid_at)
+        except (ValueError, TypeError, OverflowError):
+            return "invalid_value"
+        if valid_at > received:
+            return "future_timestamp"
+        previous = self._references.get(key)
+        if previous is not None:
+            if received < previous.received_timestamp_ms:
+                return "clock_rollback"
+            if valid_at < previous.valid_timestamp_ms:
+                return "out_of_order"
+            if valid_at == previous.valid_timestamp_ms:
+                return "duplicate" if price == previous.price else "conflict"
+        self._references[key] = _ReferenceState(price, valid_at, received)
+        return "accepted"
 
-        self._references[str(symbol).upper()] = _ReferenceState(
-            price=float(price),
-            valid_timestamp_ms=int(valid_timestamp_ms),
-            received_timestamp_ms=received_timestamp_ms or self._now_ms(),
-        )
+    def report_quality(self) -> None:
+        """Emit non-overlapping SDK callback counts without retaining raw events."""
+        if not self._book_counts and not self._reference_counts:
+            return
+        report = {
+            "observed_at_utc": datetime.now(UTC).isoformat(),
+            "book": self._book_counts,
+            "reference": self._reference_counts,
+        }
+        print("ws_quality=" + json.dumps(report, separators=(",", ":"), sort_keys=True), flush=True)
+        self._book_counts.clear()
+        self._reference_counts.clear()
 
     def observations(
         self,
@@ -143,25 +217,54 @@ def _transport_event(event: str, connection_id: str, *_payload: Any) -> None:
     )
 
 
+def _ws_proxy_from_env() -> dict[str, str | int]:
+    """Read an explicitly selected HTTP(S) gateway for the official SDK."""
+    proxy = urlsplit(os.environ.get("WSS_PROXY", ""))
+    if (proxy.scheme not in {"http", "https"} or not proxy.hostname
+            or proxy.username is not None or proxy.password is not None
+            or proxy.path not in {"", "/"} or proxy.query or proxy.fragment):
+        raise ValueError("WSS_PROXY must be an HTTP(S) proxy origin without credentials")
+    host = proxy.hostname
+    return {
+        "protocol": proxy.scheme,
+        "host": f"[{host}]" if ":" in host else host,
+        "port": proxy.port or (443 if proxy.scheme == "https" else 80),
+    }
+
+
 async def collect_stream(
     *,
     csv_path: str,
     quote_asset: str = "USDT",
     symbols: set[str] | None = None,
     duration_seconds: float = 300.0,
+    discovery_timeout_ms: int | None = None,
+    use_wss_proxy: bool = False,
     sample_seconds: float = 1.0,
     subscription_delay_seconds: float = DEFAULT_SUBSCRIPTION_DELAY_SECONDS,
 ) -> None:
     """Collect synchronized bStocks book/reference snapshots from official Binance streams."""
+    if discovery_timeout_ms is not None and discovery_timeout_ms <= 0:
+        raise ValueError("discovery_timeout_ms must be positive")
     if sample_seconds <= 0:
         raise ValueError("sample_seconds must be positive")
     if subscription_delay_seconds < 0.25:
         raise ValueError("subscription_delay_seconds must be >= 0.25 to respect stream controls")
 
-    instruments = _select_instruments(
-        discover_bstocks(quote_asset=quote_asset),
-        {symbol.upper() for symbol in symbols} if symbols else None,
-    )
+    ws_proxy = _ws_proxy_from_env() if use_wss_proxy else None
+    requested = {symbol.upper() for symbol in symbols} if symbols else None
+    print(f"discovery_started observed_at_utc={datetime.now(UTC).isoformat()}", flush=True)
+    try:
+        instruments = discover_bstocks(
+            client=public_spot_client(timeout_ms=discovery_timeout_ms),
+            quote_asset=quote_asset,
+            symbols=requested,
+        )
+    except Exception as exc:
+        print(f"discovery_failed observed_at_utc={datetime.now(UTC).isoformat()} "
+              f"error_type={type(exc).__name__}", flush=True)
+        raise
+    instruments = _select_instruments(instruments, requested)
     stream_count = len(instruments) * 2
     if stream_count > MAX_STREAMS_PER_CONNECTION:
         raise ValueError(
@@ -170,7 +273,7 @@ async def collect_stream(
         )
 
     ws_config = ConfigurationWebSocketStreams(
-        stream_url=os.getenv("STREAM_URL", SPOT_WS_STREAMS_PROD_URL)
+        stream_url=os.getenv("STREAM_URL", SPOT_WS_STREAMS_PROD_URL), proxy=ws_proxy
     )
     client = Spot(config_ws_streams=ws_config)
     handles: list[Any] = []
@@ -182,7 +285,12 @@ async def collect_stream(
         streams.url_paths = [""]
     terminal_close = asyncio.Event()
     try:
-        connection = await streams.create_connection()
+        _transport_event("connect_requested", "-")
+        try:
+            connection = await streams.create_connection()
+        except Exception:
+            _transport_event("connect_failed", "-")
+            raise
         if connection is None:
             _transport_event("connect_failed", "-")
             raise ConnectionError("WebSocket connection could not be established")
@@ -220,6 +328,7 @@ async def collect_stream(
                     pass
             if terminal_close.is_set():
                 raise ConnectionError("WebSocket closed during collection")
+            state.report_quality()
             observations = state.observations(instruments)
             append_snapshot_csv(observations, csv_path)
             summary = summarize(observations)
@@ -230,7 +339,10 @@ async def collect_stream(
             )
     finally:
         _transport_event("cleanup_requested", "-")
-        await streams.close_connection(close_session=True)
+        try:
+            await streams.close_connection(close_session=True)
+        finally:
+            state.report_quality()
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -243,6 +355,10 @@ def _parser() -> argparse.ArgumentParser:
         help="Optional comma-separated subset, e.g. SPYBUSDT,NVDABUSDT",
     )
     parser.add_argument("--duration-seconds", type=float, default=300.0)
+    parser.add_argument("--use-wss-proxy", action="store_true",
+                        help="Pass WSS_PROXY (HTTP(S) origin without credentials) to the SDK")
+    parser.add_argument("--discovery-timeout-ms", type=int,
+                        help="Per-request SDK REST timeout for instrument discovery (milliseconds)")
     parser.add_argument("--sample-seconds", type=float, default=1.0)
     parser.add_argument(
         "--subscription-delay-seconds",
@@ -266,6 +382,8 @@ def main() -> None:
             quote_asset=args.quote,
             symbols=symbols,
             duration_seconds=args.duration_seconds,
+            discovery_timeout_ms=args.discovery_timeout_ms,
+            use_wss_proxy=args.use_wss_proxy,
             sample_seconds=args.sample_seconds,
             subscription_delay_seconds=args.subscription_delay_seconds,
         )

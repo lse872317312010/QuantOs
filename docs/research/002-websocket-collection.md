@@ -35,11 +35,53 @@ Streaming observations add:
 - book_update_id: Binance bookTicker update ID when present;
 - reference_lag_ms: sample time minus Binance engine timestamp at which the reference was valid.
 
-These fields make stale observations measurable during later research.
+The streaming collector tracks ordering separately for each symbol and feed. After observing a
+book update ID, it accepts only strictly larger IDs (gaps are allowed). An unnumbered book can
+be used until the first numbered update. For reference prices, the validity timestamp must
+advance and must not be ahead of local receipt. A receipt clock that moves backwards cannot
+replace the last accepted message on that feed. Repeated or older keys, including conflicting
+prices at the same key, preserve the last accepted quote and its original receipt time. A newer
+key refreshes the feed even when the price stays flat. Accurate receiver time matters: reference
+updates ahead of the receiver are discarded until clocks agree. These rules apply within one
+collector run. Existing sampled files retain their recorded values.
+
+## Reading callback counts
+
+Save stdout alongside the CSV. Each nonempty `ws_quality=` JSON line contains the UTC
+report time and counts for `book` and `reference` across all subscribed instruments.
+Add the lines for session totals. A report covers callbacks since the previous report
+(or startup), including unpaired feeds. Sampling flushes the counts before writing the
+CSV. Cleanup flushes any remainder, even on a premature close. Empty intervals emit
+nothing. A log from a collector without this feature has **unknown** rejection counts.
+
+Each SDK callback has one outcome:
+
+- `accepted` replaces the current state for that feed. Multiple updates may precede a sample.
+- `duplicate` repeats a key and its quoted prices. `conflict` changes prices at the same key.
+- `out_of_order` has an older key. `missing_update_id` follows a numbered book without an ID.
+- `clock_rollback` precedes the previous receipt. `future_timestamp` is a reference valid
+  after receipt.
+- `missing_field` lacks a required field. `invalid_value` includes malformed keys, nonpositive
+  or nonfinite prices and crossed books.
+
+Rejected updates preserve both the previous value and receipt time. These counts exclude
+messages lost before the callback or rejected by the SDK. They do not measure network loss.
+Check connection events and sample ages separately. Reports contain no raw messages.
 
 ## Run
 
     bstocks-stream --symbols SPYBUSDT,NVDABUSDT --duration-seconds 600
+
+For one requested symbol, discovery queries its exchange metadata and verifies its external
+reference calculation. For multiple symbols it filters the trading list before querying the
+requested calculations. To allow a slower REST response, pass `--discovery-timeout-ms 12000`.
+The value applies to each discovery request; the sampling duration starts after subscription.
+
+With an existing HTTP(S) gateway configured in `WSS_PROXY`, add `--use-wss-proxy` to pass
+that origin to the official SDK. This option supports origins without user information.
+Capture stdout with the CSV. `discovery_started` and `discovery_failed` describe metadata
+lookup, `connect_requested` precedes the handshake, and `open` is the SDK's observation
+of a connection. Use `cleanup_requested` to identify a local shutdown before `close`.
 
 Default output:
 
