@@ -6,7 +6,7 @@ import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
@@ -127,6 +127,8 @@ class ReviewReceipt:
 
 @dataclass(frozen=True, slots=True)
 class JournalEntry:
+    """A journal result carries its global append position beside the original digest."""
+
     forecast_id: str
     kind: str
     hypothesis_id: str
@@ -134,10 +136,19 @@ class JournalEntry:
     recorded_at: datetime
     target_end: datetime
     payload: str
+    # Position is separate from event identity and absent on uncommitted drafts.
+    sequence: int | None = field(default=None, compare=False)
+
+    def __post_init__(self) -> None:
+        if self.sequence is not None and (type(self.sequence) is not int or self.sequence < 1):
+            raise ValueError("expected positive integer journal sequence")
 
     @property
     def digest(self) -> str:
-        return _digest(_encode(asdict(self)))
+        # Preserve historical receipts, including predecessor and withdrawal links.
+        event = asdict(self)
+        del event["sequence"]
+        return _digest(_encode(event))
 
 
 # REPLACE deletes conflicting rows without firing DELETE triggers on connections
@@ -185,7 +196,9 @@ def _open(path: Path, *, create: bool = False) -> Iterator[sqlite3.Connection]:
 
 
 def _read(row: tuple) -> JournalEntry:
-    fid, kind, hid, version, at, target, payload, digest, _ = row
+    fid, kind, hid, version, at, target, payload, digest, sequence = row
+    if sequence is None:
+        raise ValueError("missing journal sequence")
     entry = JournalEntry(
         fid,
         kind,
@@ -194,6 +207,7 @@ def _read(row: tuple) -> JournalEntry:
         as_utc(datetime.fromisoformat(at)),
         as_utc(datetime.fromisoformat(target)),
         payload,
+        sequence,
     )
     if entry.digest != digest:
         raise ValueError("registration digest mismatch")
@@ -311,6 +325,8 @@ def _check_history(
 
 
 def _insert(db: sqlite3.Connection, entry: JournalEntry) -> JournalEntry:
+    if entry.sequence is not None:
+        raise ValueError("journal sequence is assigned on append")
     latest = db.execute("SELECT * FROM forecast_events ORDER BY sequence DESC LIMIT 1").fetchone()
     if latest and _read(latest).recorded_at > entry.recorded_at:
         raise ValueError("registration clock moved backwards")
@@ -319,7 +335,7 @@ def _insert(db: sqlite3.Connection, entry: JournalEntry) -> JournalEntry:
     # lock, so give the BEFORE trigger an explicit sequence, not an undefined rowid.
     db.execute(_REPLACE_GUARD)
     sequence = latest[-1] + 1 if latest else 1
-    db.execute(
+    cursor = db.execute(
         "INSERT INTO forecast_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             entry.forecast_id,
@@ -333,7 +349,9 @@ def _insert(db: sqlite3.Connection, entry: JournalEntry) -> JournalEntry:
             sequence,
         ),
     )
-    return entry
+    if cursor.rowcount != 1 or cursor.lastrowid != sequence:
+        raise ValueError("journal append did not persist the assigned sequence")
+    return replace(entry, sequence=sequence)
 
 
 class ForecastJournal:
@@ -497,4 +515,7 @@ class ForecastJournal:
             now = _now()
             if now < original.recorded_at:
                 raise ValueError("withdrawal predates registration")
-            return _insert(db, replace(original, kind="withdraw", recorded_at=now, payload=payload))
+            withdrawal = replace(
+                original, kind="withdraw", recorded_at=now, payload=payload, sequence=None,
+            )
+            return _insert(db, withdrawal)

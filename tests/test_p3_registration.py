@@ -4,10 +4,12 @@ import json
 import multiprocessing
 import os
 import sqlite3
-from contextlib import closing
-from dataclasses import asdict, replace
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+from dataclasses import FrozenInstanceError, asdict, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from threading import Barrier, Event
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -41,6 +43,8 @@ def test_workspace_rehearsal_and_original_kept(demo):
     assert report["verified_backup_events"] == 3
     assert [len(f["digests"]) for f in report["frames"]] == [1, 1, 1, 1, 1, 2, 3]
     first, second, cancelled = report["entries"]
+    assert [e["sequence"] for e in report["entries"]] == [1, 2, 3]
+    assert [f["sequence"] for f in report["frames"]] == [1, 1, None, None, None, 2, 3]
     assert first["payload"]["proposal"]["probability"] == 0.55
     assert first["payload"]["proposal"]["supersedes_digest"] is None
     assert second["payload"]["proposal"]["probability"] == 0.65
@@ -126,6 +130,7 @@ def test_abrupt_exit_either_side_of_commit(journal, args, before):
     old = recovered.entries("demo")
     assert len(old) == (0 if before else 1)
     entry = recovered.register(*args)
+    assert entry.sequence == 1
     assert recovered.entries("demo") == (entry,)
     if old:
         assert entry == old[0]
@@ -142,6 +147,106 @@ def test_append_withdrawal_and_idempotent_retry(journal, args):
     with pytest.raises(ValueError, match="unknown"):
         journal.withdraw("missing", reviewer="fixture", reason="withdraw")
     assert journal.entries("demo") == (original, receipt)
+
+
+def test_concurrent_equal_clock_receipts_arrive_in_reverse_append_order(
+    journal, args, demo, monkeypatch, tmp_path,
+):
+    plan, item, _ = args
+    other = replace(
+        plan, forecast_id="g1", hypothesis=replace(plan.hypothesis, hypothesis_id="other"),
+    )
+    start, delivered = Barrier(2), Event()
+    replies = []
+    connect = reg._open
+
+    @contextmanager
+    def delay_first_response(path):
+        with connect(path) as db:
+            yield db
+            # Hold the first response after SQLite has released the writer lock.
+            assert not db.in_transaction
+            if db.execute("SELECT last_insert_rowid()").fetchone() == (1,):
+                assert delivered.wait(timeout=10)
+
+    def write(draft):
+        review = demo.fixture_review(draft, item, demo.AT)
+        start.wait(timeout=10)
+        replies.append(reg.ForecastJournal(journal.path).register(draft, item, review))
+        delivered.set()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reg, "_now", lambda: demo.AT)
+        patch.setattr(reg, "_open", delay_first_response)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(write, (plan, other)))
+    later, earlier = replies
+    assert earlier.recorded_at == later.recorded_at == demo.AT
+    assert [entry.sequence for entry in replies] == [2, 1]
+    with pytest.raises(FrozenInstanceError):
+        earlier.sequence = 2
+    saved = [(e.sequence, e.digest) for e in replies]
+    backup = reg.ForecastJournal(tmp_path / "backup.sqlite")
+    with closing(sqlite3.connect(journal.path)) as src, closing(sqlite3.connect(backup.path)) as dst:
+        src.backup(dst)
+    with pytest.raises(ValueError, match="receipt mismatch"):
+        backup.verify_recovery(tuple(e.digest for e in replies))
+    assert backup.verify_recovery(demo._ordered_receipts(saved, through=2)) == 2
+
+
+def test_external_receipts_require_a_trusted_complete_sequence(journal, args, demo):
+    first = journal.register(*args)
+    last = journal.withdraw("f1", reviewer="fixture", reason="withdraw")
+    a, b = (first.sequence, first.digest), (last.sequence, last.digest)
+    assert demo._ordered_receipts((b, a, a), through=2) == (first.digest, last.digest)
+    for invalid in (None, True, False, 0, -1, 1.0, "1"):
+        with pytest.raises(ValueError, match="sequence"):
+            demo._ordered_receipts(((invalid, first.digest), b), through=2)
+        with pytest.raises(ValueError, match="sequence"):
+            demo._ordered_receipts((a,), through=invalid)
+    for invalid in ((a,), (b,), (a, (3, last.digest)), (a, (2, first.digest)), (a, (1, last.digest), b)):
+        with pytest.raises(ValueError, match="sequence"):
+            demo._ordered_receipts(invalid, through=2)
+    # A fabricated but contiguous order still needs to match independent event digests.
+    swapped = demo._ordered_receipts(((2, first.digest), (1, last.digest)), through=2)
+    with pytest.raises(ValueError, match="receipt mismatch"):
+        journal.verify_recovery(swapped)
+
+
+def test_stored_sequence_must_be_a_positive_integer(journal, args):
+    first = journal.register(*args)
+    with closing(sqlite3.connect(journal.path)) as db:
+        row = db.execute("SELECT * FROM forecast_events").fetchone()
+        for invalid in (None, True, False, 0, -1, 1.0, "1"):
+            with pytest.raises(ValueError, match="sequence"):
+                reg._read((*row[:-1], invalid))
+        db.execute("DROP TRIGGER prevent_event_change")
+        db.execute("UPDATE forecast_events SET sequence = 0")
+        db.commit()
+    with pytest.raises(ValueError, match="sequence"):
+        journal.entries("demo")
+    with pytest.raises(ValueError, match="sequence"):
+        journal.register(*args)
+    with pytest.raises(ValueError, match="sequence"):
+        journal.verify_recovery((first.digest,))
+
+
+def test_only_a_successful_insert_can_issue_a_sequence(journal, args):
+    with closing(sqlite3.connect(journal.path)) as db:
+        db.execute(
+            "CREATE TRIGGER skip BEFORE INSERT ON forecast_events BEGIN SELECT RAISE(IGNORE); END"
+        )
+        with pytest.raises(ValueError, match="assigned sequence"):
+            journal.register(*args)
+        assert journal.entries("demo") == ()
+        db.execute("DROP TRIGGER skip")
+    first = journal.register(*args)
+    assert first.sequence == 1
+    with reg._open(journal.path) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        with pytest.raises(ValueError, match="assigned on append"):
+            reg._insert(db, replace(first, sequence=2))
+    assert journal.entries("demo") == (first,)
 
 
 @pytest.mark.parametrize(("version", "parent"), [(1, "f1"), (3, "f1"), (2, None), (2, "other")])
@@ -225,13 +330,23 @@ def test_legacy_approval_only_retries_the_original_event(journal, args, demo, mo
             demo.AT + timedelta(hours=1),
             reg._encode({"proposal": proposal, "review": asdict(old_review)}),
         )
+        assert event.sequence is None
+        # The old seven-field representation must remain byte-for-byte verifiable.
+        original = asdict(event)
+        del original["sequence"]
+        expected_digest = reg._digest(reg._encode(original))
         with reg._open(journal.path) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            reg._insert(db, event)
-        assert journal.register(request, item, old_review) == event
+            saved = reg._insert(db, event)
+        before = journal.path.read_bytes()
+        retry = journal.register(request, item, old_review)
+        assert retry == saved == event
+        assert retry.sequence == saved.sequence == len(originals) + 1
+        assert retry.digest == event.digest == expected_digest
+        assert journal.path.read_bytes() == before
         with pytest.raises(ValueError, match="approved review"):
             journal.register(replace(request, probability=0.65), item, old_review)
-        originals.append(event)
+        originals.append(saved)
     previous = originals[-1]
     next_plan = replace(
         plan, forecast_id="f3", supersedes=previous.forecast_id, supersedes_digest=previous.digest,
@@ -532,6 +647,27 @@ def test_legacy_guard_install_is_atomic_and_survives_backup(journal, args, tmp_p
     assert restored.entries("demo") == journal.entries("demo") == (original, withdrawn)
 
 
+def _import_damaged_event(path, event, *, reversed_order):
+    with closing(sqlite3.connect(path)) as db:
+        if reversed_order:
+            # Both positions must be valid to isolate the broken order of the link.
+            db.execute("DROP TRIGGER prevent_event_change")
+            db.execute("UPDATE forecast_events SET sequence = 2")
+            db.executescript(reg._SCHEMA)
+        sequence = 1 if reversed_order else 2
+        db.execute(
+            "INSERT INTO forecast_events VALUES (?,?,?,?,?,?,?,?,?)",
+            (event.forecast_id, event.kind, event.hypothesis_id, event.version,
+             event.recorded_at.isoformat(), event.target_end.isoformat(), event.payload,
+             event.digest, sequence),
+        )
+        db.commit()
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        rows = db.execute("SELECT * FROM forecast_events ORDER BY sequence").fetchall()
+        assert (event, sequence) in [(reg._read(row), row[-1]) for row in rows]
+        return rows
+
+
 @pytest.mark.parametrize("damage", [
     "foreign", "orphan", "wrong-hypothesis", "wrong-version", "wrong-target",
     "earlier-time", "earlier-sequence", "empty-reason", "bad-json",
@@ -563,17 +699,7 @@ def test_recovery_rejects_unlinked_withdrawal(
         "earlier-time": {"recorded_at": demo.AT - timedelta(microseconds=1)},
     }
     event = replace(withdrawal, **changes.get(damage, {}))
-    with closing(sqlite3.connect(journal.path)) as db:
-        db.execute(
-            "INSERT INTO forecast_events VALUES (?,?,?,?,?,?,?,?,?)",
-            (event.forecast_id, event.kind, event.hypothesis_id, event.version,
-             event.recorded_at.isoformat(), event.target_end.isoformat(), event.payload,
-             event.digest, 0 if damage == "earlier-sequence" else 2),
-        )
-        db.commit()
-        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-        before = db.execute("SELECT * FROM forecast_events ORDER BY sequence").fetchall()
-        assert event in [reg._read(row) for row in before]
+    before = _import_damaged_event(journal.path, event, reversed_order=damage == "earlier-sequence")
 
     recovered = reg.ForecastJournal(journal.path)
     with pytest.raises(ValueError, match="withdrawal link"):
@@ -676,17 +802,7 @@ def test_recovery_blocks_broken_registration_chain(
             payload["proposal"]["probability"] = 0.6
         event = replace(event, payload=reg._encode(payload))
 
-    with closing(sqlite3.connect(journal.path)) as db:
-        db.execute(
-            "INSERT INTO forecast_events VALUES (?,?,?,?,?,?,?,?,?)",
-            (event.forecast_id, event.kind, event.hypothesis_id, event.version,
-             event.recorded_at.isoformat(), event.target_end.isoformat(), event.payload,
-             event.digest, 0 if damage == "reversed" else 2),
-        )
-        db.commit()
-        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-        before = db.execute("SELECT * FROM forecast_events ORDER BY sequence").fetchall()
-        assert event in [reg._read(row) for row in before]
+    before = _import_damaged_event(journal.path, event, reversed_order=damage == "reversed")
 
     recovered = reg.ForecastJournal(journal.path)
     with pytest.raises(ValueError, match="registration chain"):
@@ -741,11 +857,16 @@ def test_interleaved_revisions_with_equal_clocks_survive_backup(
         source.backup(backup)
     assert restored.entries("demo") == (first, second, cancelled)
     assert restored.entries("other") == (other,)
+    assert [e.sequence for e in restored.entries("demo")] == [1, 3, 4]
+    assert restored.entries("other")[0].sequence == 2
+    assert [e.sequence for e in (first, other, second, cancelled)] == [1, 2, 3, 4]
     receipts = (first.digest, other.digest, second.digest, cancelled.digest)
     assert restored.verify_recovery(receipts) == 4
     with pytest.raises(ValueError, match="receipt mismatch"):
         restored.verify_recovery((other.digest, first.digest, *receipts[2:]))
-    assert restored.register(*args) == first
+    retry = restored.register(*args)
+    assert retry == first and retry.sequence == 1
+    assert restored.withdraw("f1", reviewer="fixture", reason="withdraw old version").sequence == 4
 
 
 def test_recovery_requires_the_withdrawal_even_when_a_stale_backup_is_valid(

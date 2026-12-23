@@ -100,6 +100,21 @@ def fixture_review(plan, item, at):
     return ReviewReceipt("synthetic-reviewer", at, plan.fingerprint(item), True)
 
 
+def _ordered_receipts(receipts, *, through):
+    """Use independent successful responses and a separately known recovery point."""
+    if type(through) is not int or through < 1:
+        raise ValueError("invalid recovery sequence")
+    saved = {}
+    for number, digest in receipts:
+        if type(number) is not int or not 1 <= number <= through:
+            raise ValueError("invalid receipt sequence")
+        if saved.setdefault(number, digest) != digest:
+            raise ValueError("conflicting receipts for one sequence")
+    if len(saved) != through or len(set(saved.values())) != through:
+        raise ValueError("incomplete sequence or repeated event digest")
+    return tuple(saved[number] for number in range(1, through + 1))
+
+
 def run():
     with TemporaryDirectory() as folder:
         path = Path(folder) / "synthetic.sqlite"
@@ -117,6 +132,7 @@ def run():
                     "action": action,
                     "digests": [r.digest for r in rows],
                     "receipt": entry.digest if entry else None,
+                    "sequence": entry.sequence if entry else None,
                 }
             )
 
@@ -164,7 +180,8 @@ def run():
         with closing(sqlite3.connect(path)) as source, closing(sqlite3.connect(backup)) as dest:
             source.backup(dest)
         # Use returned receipts, never a digest list derived from the backup itself.
-        verified = ForecastJournal(backup).verify_recovery((first.digest, second.digest, end.digest))
+        saved = [(e.sequence, e.digest) for e in (first, repeated, second, end)]
+        verified = ForecastJournal(backup).verify_recovery(_ordered_receipts(saved, through=3))
         return {
             "mode": "synthetic",
             "verified_backup_events": verified,
@@ -175,6 +192,7 @@ def run():
                     "id": r.forecast_id,
                     "kind": r.kind,
                     "version": r.version,
+                    "sequence": r.sequence,
                     "digest": r.digest,
                     "at": r.recorded_at.isoformat(),
                     "target": r.target_end.isoformat(),
