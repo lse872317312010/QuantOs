@@ -201,12 +201,33 @@ def _whole_ms(name: str) -> pl.Expr:
     )
 
 
+def _capture_clock() -> tuple[pl.Expr, pl.Expr]:
+    text = pl.col("observed_at_utc").cast(pl.String).str.strip_chars(" ")
+    instant = text.str.to_datetime("%+", time_unit="us", time_zone="UTC", strict=False)
+    return text, instant
+
+
 def _capture_matches(observed: pl.Expr) -> pl.Expr:
     """Check the optional ISO clock without changing the millisecond research key."""
-    text = pl.col("observed_at_utc").cast(pl.String).str.strip_chars(" ")
+    text, instant = _capture_clock()
     exact = text.str.contains(f"^{ISO_CAPTURE_PATTERN}$")
-    instant = text.str.to_datetime("%+", time_unit="us", time_zone="UTC", strict=False)
     return (text.fill_null("") == "") | (exact & (instant.dt.epoch("ms") == observed))
+
+
+def _latest_observation(signals: pl.DataFrame) -> datetime:
+    """Use the latest verified receipt across symbols, including ties in the last ms."""
+    latest_ms = int(signals["observed_timestamp_ms"].max())
+    if "observed_at_utc" in signals.columns:
+        # Nonblank clocks have already passed _capture_matches. Earlier millisecond
+        # buckets cannot contain a later instant. Blank legacy clocks use the ms key.
+        _, instant = _capture_clock()
+        exact = (
+            signals.lazy().filter(pl.col("observed_timestamp_ms") == latest_ms)
+            .select(instant.max()).collect().item()
+        )
+        if exact is not None:
+            return exact
+    return datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=latest_ms)
 
 
 def _verified_samples(frame: pl.DataFrame) -> pl.DataFrame:
@@ -577,7 +598,7 @@ def analyze_file(
     walk_forward_folds.write_csv(target / "walk_forward_folds.csv")
     walk_forward_summary.write_csv(target / "walk_forward_summary.csv")
     # A rerun produces newly available research, even when all inputs are historical.
-    latest_observation = datetime.fromtimestamp(int(signals["observed_timestamp_ms"].max()) / 1000, UTC)
+    latest_observation = _latest_observation(signals)
     gate_available_at = max(datetime.now(UTC), latest_observation).isoformat()
     if not promotion_gate.is_empty():
         promotion_gate = promotion_gate.with_columns(pl.lit(gate_available_at).alias("available_at"))

@@ -7,6 +7,8 @@ from zoneinfo import ZoneInfo
 import polars as pl
 import pytest
 
+from bstocks_alpha import research
+from bstocks_alpha.evidence import BStocksResearchGateEvidenceProvider
 from bstocks_alpha.research import analyze_file, prepare_signals
 from bstocks_alpha.validation import MATCHED_EXIT_MS
 
@@ -116,3 +118,59 @@ def test_unrepresentable_or_malformed_iso_cannot_be_reinterpreted_as_missing(tmp
     with pytest.raises(ValueError, match="No usable observations"):
         analyze_file(path, target)
     assert not target.exists()
+
+
+@pytest.mark.parametrize("mode", ["exact", "mixed", "blank", "legacy", "rerun"])
+def test_research_gate_waits_for_the_last_usable_capture_and_analysis_clock(
+    tmp_path, monkeypatch, mode
+):
+    # Second occurrence of 01:30 in New York. Distinct symbols may share a millisecond.
+    last = datetime(2026, 11, 1, 6, 30, 0, 123999, UTC)
+    first = last - timedelta(seconds=1)
+    clock = last + timedelta(hours=1) if mode == "rerun" else first
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.astimezone(tz)
+
+    rows = [
+        capture(first, first.isoformat()),
+        capture(last, " 2026-11-01T01:30:00.123999000-05:00 "),
+    ]
+    expected = last
+    if mode == "mixed":
+        # The last file row or a single row from the largest ms is insufficient.
+        other = capture(last, "2026-11-01T12:15:00.123001+05:45")
+        blank = other | {"symbol": "ZZZ", "observed_at_utc": ""}
+        rows = [other | {"symbol": "AAA"}, *rows, blank]
+        later = last + timedelta(seconds=2)
+        late = capture(later, later.isoformat())
+        late["available_timestamp_ms"] += 1
+        rows.append(late)
+    if mode in ("legacy", "blank"):
+        expected = last.replace(microsecond=123000)
+        rows[-1]["observed_at_utc"] = " "
+        if mode == "legacy":
+            for row in rows:
+                del row["observed_at_utc"]
+
+    monkeypatch.setattr(research, "datetime", Clock)
+    source, target = tmp_path / "basis.csv", tmp_path / "result"
+    pl.DataFrame(rows).write_csv(source)
+    analyze_file(source, target, horizons_s=(1,), max_match_lag_ms=0, thresholds_bps=(5.0,))
+    # Gate publication uses the exact receipt. The matching key remains in milliseconds.
+    labels = pl.read_parquet(target / "forward_outcomes.parquet")
+    assert labels["forward_match_lag_ms"].drop_nulls().to_list() == [0]
+    path = target / "promotion_gate.csv"
+    gate = pl.read_csv(path)
+    available = max(clock, expected)
+    assert gate["available_at"].unique().to_list() == [available.isoformat()]
+    context = gate.select(
+        "horizon_s", "market_session", "preferred_side", "threshold_bps"
+    ).row(0, named=True)
+    reader = BStocksResearchGateEvidenceProvider(path)
+    query = {"instrument": "TEST.BINANCE", "context": context}
+    assert not reader.collect_evidence(**query, as_of=available - timedelta(microseconds=1))
+    local = available.astimezone(ZoneInfo("America/New_York"))
+    assert len(reader.collect_evidence(**query, as_of=local)) == 1
