@@ -22,9 +22,19 @@ incoming control-message limit. The collector therefore:
 - rejects universes requiring more than 1024 streams;
 - spaces subscription requests by 0.30 seconds by default;
 - refuses a subscription delay below 0.25 seconds;
+- sends one `LIST_SUBSCRIPTIONS` request after the last delay on the same connection;
 - closes the connection as a unit instead of sending a burst of unsubscribe requests.
 
-This is intentionally thin policy around the official SDK rather than a custom socket client.
+The collector prints `subscribed` only when the server lists exactly the requested pairs
+of streams, in any order. A missing, extra or malformed entry, an error or a missing
+confirmation stops startup with `subscription_failed`. If the SDK reports terminal
+closure during startup, the collector stops waiting and cleans up. Neither failure starts
+sampling. Messages already delivered by the SDK still count toward the final quality report.
+
+This is a one-time subscription check. It cannot prove that a feed will send data or that
+it remained connected. SDK 14.0.0 and 15.1.0 default to a 20-second wait for this control
+reply. That timeout does not cover discovery, connection setup or the pacing delays.
+The earlier sessions recorded in #62 predate this check.
 
 ## Timing fields
 
@@ -94,16 +104,21 @@ to each discovery request. All durations and delays must be finite. Sampling dur
 starts after subscription.
 
 With an existing HTTP(S) gateway configured in `WSS_PROXY`, add `--use-wss-proxy` to pass
-that origin to the official SDK. This option supports origins without user information.
+that origin to the official SDK. Supply a host without credentials, query, fragment or
+path beyond an optional trailing slash. Omit the port for the default or choose 1–65535.
 Capture stdout with the CSV. `discovery_started` and `discovery_failed` describe metadata
 lookup, `connect_requested` precedes the handshake, and `open` is the SDK's observation
 of a connection. Use `cleanup_requested` to identify a local shutdown before `close`.
+Keep stderr separate. SDK diagnostics and uncaught exceptions can contain upstream messages
+or paths. Review all logs locally before any authorized sharing.
 
 Default output:
 
     data/stream_basis.csv
 
 A duration <= 0 keeps sampling until the process is stopped or the upstream connection closes.
+For a positive duration the final sampling wait is capped at the remaining time. A short
+window may end with a partial interval. File writes and SDK cleanup can take additional time.
 
 ## Next step
 

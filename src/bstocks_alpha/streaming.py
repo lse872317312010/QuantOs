@@ -272,16 +272,28 @@ def _transport_event(event: str, connection_id: str, *_payload: Any) -> None:
 
 def _ws_proxy_from_env() -> dict[str, str | int]:
     """Read an explicitly selected HTTP(S) gateway for the official SDK."""
-    proxy = urlsplit(os.environ.get("WSS_PROXY", ""))
-    if (proxy.scheme not in {"http", "https"} or not proxy.hostname
+    raw = os.environ.get("WSS_PROXY", "")
+    error = "WSS_PROXY must be an HTTP(S) proxy origin without credentials"
+    try:
+        proxy = urlsplit(raw)
+        host, port = proxy.hostname, proxy.port
+    except ValueError:
+        # URL and port parsing errors can contain the original input.
+        raise ValueError(error) from None
+    if (proxy.scheme not in {"http", "https"} or not host or port == 0
             or proxy.username is not None or proxy.password is not None
-            or proxy.path not in {"", "/"} or proxy.query or proxy.fragment):
-        raise ValueError("WSS_PROXY must be an HTTP(S) proxy origin without credentials")
-    host = proxy.hostname
+            or proxy.path not in {"", "/"} or any(c in raw for c in "\\?#")
+            or any(c.isspace() or not c.isprintable() for c in raw)):
+        raise ValueError(error)
+    host = f"[{host}]" if ":" in host else host
+    # urlsplit accepts empty ports and may ignore text after an IPv6 literal.
+    authority_host = proxy.netloc if port is None else proxy.netloc.rsplit(":", 1)[0]
+    if authority_host.lower() != host.lower():
+        raise ValueError(error)
     return {
         "protocol": proxy.scheme,
-        "host": f"[{host}]" if ":" in host else host,
-        "port": proxy.port or (443 if proxy.scheme == "https" else 80),
+        "host": host,
+        "port": port if port is not None else (443 if proxy.scheme == "https" else 80),
     }
 
 
@@ -363,26 +375,75 @@ async def collect_stream(
         else:
             _transport_event("callbacks_unavailable", "-")
 
-        for instrument in instruments:
-            book_stream = await connection.book_ticker(symbol=instrument.symbol.lower())
-            book_stream.on("message", state.on_book)
-            handles.append(book_stream)
-            await asyncio.sleep(subscription_delay_seconds)
+        async def subscribe() -> None:
+            expected = set()
+            for instrument in instruments:
+                symbol = instrument.symbol.lower()
+                for request, suffix, callback in (
+                    (connection.book_ticker, "bookTicker", state.on_book),
+                    (connection.reference_price, "referencePrice", state.on_reference),
+                ):
+                    if terminal_close.is_set():
+                        return
+                    stream = await request(symbol=symbol)
+                    stream.on("message", partial(callback, expected_symbol=instrument.symbol))
+                    handles.append(stream)
+                    expected.add(f"{symbol}@{suffix}")
+                    await asyncio.sleep(subscription_delay_seconds)
 
-            reference_stream = await connection.reference_price(symbol=instrument.symbol.lower())
-            reference_stream.on("message", state.on_reference)
-            handles.append(reference_stream)
-            await asyncio.sleep(subscription_delay_seconds)
+            # SDK handles confirm local registration only. Ask the server once.
+            if terminal_close.is_set():
+                return
+            error = "WebSocket subscription confirmation failed"
+            try:
+                listing = await connection.list_subscribe()
+            except ValueError:
+                raise ConnectionError(error) from None
+            if not isinstance(listing, dict) or "error" in listing or "code" in listing:
+                raise ConnectionError(error)
+            active = listing.get("result")
+            if (
+                not expected
+                or len(expected) != stream_count
+                or not isinstance(active, list)
+                or len(active) != stream_count
+                or not all(isinstance(name, str) for name in active)
+                or set(active) != expected
+            ):
+                raise ConnectionError(error)
 
-        print(f"subscribed instruments={len(instruments)} streams={len(handles)}")
+        # A terminal close can arrive during pacing or while awaiting the listing.
+        startup = asyncio.create_task(subscribe())
+        closed = asyncio.create_task(terminal_close.wait())
+        try:
+            await asyncio.wait((startup, closed), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            startup.cancel()
+            closed.cancel()
+            await asyncio.gather(startup, closed, return_exceptions=True)
+        if terminal_close.is_set():
+            raise ConnectionError("WebSocket closed during collection")
+        try:
+            startup.result()
+        except Exception:
+            _transport_event("subscription_failed", "-")
+            raise
+
+        print(f"subscribed instruments={len(instruments)} streams={len(handles)}", flush=True)
 
         loop = asyncio.get_running_loop()
         deadline = None if duration_seconds <= 0 else loop.time() + duration_seconds
 
-        while deadline is None or loop.time() < deadline:
+        while True:
+            timeout = sample_seconds
+            if deadline is not None:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
+                timeout = min(timeout, remaining)
             if not terminal_close.is_set():
                 try:
-                    await asyncio.wait_for(terminal_close.wait(), timeout=sample_seconds)
+                    await asyncio.wait_for(terminal_close.wait(), timeout=timeout)
                 except TimeoutError:
                     pass
             if terminal_close.is_set():
