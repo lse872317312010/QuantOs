@@ -61,6 +61,23 @@ at or after t + H. The match must be no more than max_match_lag_ms after the req
 This prevents a 1-second outcome from silently matching a quote many minutes later across a data
 gap.
 
+For prepared inputs, `observed_timestamp_ms` must contain positive integer UTC
+milliseconds. Two symbols can share a time. Repeated times for one symbol stop
+the run because arrival order cannot establish which quote to use. The matcher
+sorts the input once by time and reuses those exits across horizons. Before
+the grouped Polars join it checks adjacent exit and target times for reversals,
+including across chunks. Results remain ordered by observation time, symbol
+and horizon. An unmatched entry keeps a null exit and return.
+
+Each horizon is a positive whole number of seconds. The allowed delay is a
+nonnegative whole number of milliseconds. All observation times, target times
+and delays must fit signed 64-bit milliseconds. The output uses 64-bit integers
+for `horizon_s` so converting a long horizon to milliseconds preserves its value.
+Earlier runs with narrow or unsigned clocks could select a past quote after
+integer overflow. A 30-day horizon stored as a 32-bit integer could also leave
+a matched short without its borrow cost. Preserve those outputs and rerun from
+the verified original CSV into a new directory before using affected results.
+
 Research observations need finite bid, ask, mid, basis and all three convergence
 edge values. The CSV analysis drops rows with missing or non-finite values before
 assigning a side or edge bucket. A later valid exit can match only within the

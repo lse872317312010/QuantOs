@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from datetime import UTC, date, datetime, time, timedelta
+from numbers import Integral
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -25,6 +26,7 @@ from .validation import (
 from .walkforward import summarize_walk_forward, walk_forward_threshold_report
 
 NY = ZoneInfo("America/New_York")
+MAX_MS = 2**63 - 1
 QUOTE_VALUES = ("bid", "ask", "mid", "basis_bps")
 EDGE_VALUES = ("long_convergence_bps", "short_convergence_bps", "gross_convergence_edge_bps")
 MARKET_VALUES = (*QUOTE_VALUES, *EDGE_VALUES)
@@ -275,6 +277,13 @@ def _prepare_verified_signals(
     return label_us_equity_sessions(cleaned)
 
 
+def _check_forward_order(clock: pl.Series) -> None:
+    # Read the actual keys, including chunk boundaries. is_sorted() can trust
+    # caller-provided metadata. Global order implies order within every symbol.
+    if clock.null_count() or (clock[1:] < clock[:-1]).any():
+        raise ValueError(f"Forward matching requires non-null {clock.name} in ascending order")
+
+
 def forward_outcomes(
     signals: pl.DataFrame,
     *,
@@ -282,10 +291,18 @@ def forward_outcomes(
     max_match_lag_ms: int = 2_000,
 ) -> pl.DataFrame:
     """Join each signal to the first same-symbol observation at/after each target horizon."""
-    if not horizons_s or any(horizon <= 0 for horizon in horizons_s):
-        raise ValueError("horizons_s must contain positive integers")
-    if max_match_lag_ms < 0:
-        raise ValueError("max_match_lag_ms must be non-negative")
+    if not horizons_s or any(
+        not isinstance(h, Integral) or isinstance(h, bool) or not 0 < int(h) <= MAX_MS // 1000
+        for h in horizons_s
+    ):
+        raise ValueError("horizons_s must contain positive integers representable in Int64 ms")
+    if (
+        not isinstance(max_match_lag_ms, Integral) or isinstance(max_match_lag_ms, bool)
+        or not 0 <= int(max_match_lag_ms) <= MAX_MS
+    ):
+        raise ValueError("max_match_lag_ms must be a non-negative Int64 integer")
+    horizons_s = tuple(map(int, horizons_s))
+    max_match_lag_ms = int(max_match_lag_ms)
     if signals.is_empty():
         return signals.with_columns(
             pl.lit(None, dtype=pl.Int64).alias("horizon_s"),
@@ -301,11 +318,6 @@ def forward_outcomes(
             "use a source with unambiguous observation times"
         )
 
-    future = signals.select(
-        "symbol",
-        "observed_timestamp_ms",
-        *QUOTE_VALUES,
-    )
     # Direct callers can provide prepared rows without going through prepare_signals.
     fields = (*QUOTE_VALUES, *(name for name in EDGE_VALUES if name in signals.columns))
     schema = signals.schema
@@ -313,37 +325,45 @@ def forward_outcomes(
         _finite_values(fields).all()
     ).item():
         raise ValueError("Prepared signals require finite, non-null numeric quote and edge values")
+    # Normalize narrow/unsigned clocks before adding horizons. In particular,
+    # UInt32 can wrap a future target onto an earlier, apparently exact quote.
+    observed = signals["observed_timestamp_ms"]
+    if not observed.dtype.is_integer():
+        raise ValueError("observed_timestamp_ms must contain integer milliseconds")
+    observed = observed.cast(pl.Int64, strict=False)
+    if observed.null_count() or (observed <= 0).any():
+        raise ValueError("observed_timestamp_ms must contain positive Int64 milliseconds")
+    signals = signals.with_columns(observed).sort("observed_timestamp_ms")
+    future = signals.select(
+        "symbol",
+        pl.col("observed_timestamp_ms").alias(MATCHED_EXIT_MS),
+        *(pl.col(name).alias(f"_future_{name}") for name in QUOTE_VALUES),
+    )
+    _check_forward_order(future[MATCHED_EXIT_MS])
+    # Python integers cannot wrap. Check every target before the first join.
+    if future[MATCHED_EXIT_MS][-1] + max(horizons_s) * 1000 > MAX_MS:
+        raise ValueError("Forward target exceeds the Int64 millisecond range")
+
     outcomes: list[pl.DataFrame] = []
-
     for horizon_s in horizons_s:
-        future_frame = (
-            future.rename(
-                {
-                    "observed_timestamp_ms": MATCHED_EXIT_MS,
-                    "bid": "_future_bid",
-                    "ask": "_future_ask",
-                    "mid": "_future_mid",
-                    "basis_bps": "_future_basis_bps",
-                }
-            )
-            .sort("symbol", MATCHED_EXIT_MS)
+        entries = signals.with_columns(
+            (pl.col("observed_timestamp_ms") + horizon_s * 1_000).alias("_target_timestamp_ms")
         )
-
+        _check_forward_order(entries["_target_timestamp_ms"])
         joined = (
-            signals.with_columns(
-                (pl.col("observed_timestamp_ms") + horizon_s * 1_000).alias("_target_timestamp_ms")
-            )
-            .sort("symbol", "_target_timestamp_ms")
-            .join_asof(
-                future_frame,
+            entries.join_asof(
+                future,
                 left_on="_target_timestamp_ms",
                 right_on=MATCHED_EXIT_MS,
                 by="symbol",
                 strategy="forward",
                 tolerance=max_match_lag_ms,
+                # Polars cannot check grouped keys. Both full clocks were checked above.
+                check_sortedness=False,
             )
             .with_columns(
-                pl.lit(horizon_s).alias("horizon_s"),
+                # Downstream holding times multiply this column by 1,000.
+                pl.lit(horizon_s, dtype=pl.Int64).alias("horizon_s"),
                 (pl.col(MATCHED_EXIT_MS) - pl.col("_target_timestamp_ms")).alias(
                     "forward_match_lag_ms"
                 ),
