@@ -2,6 +2,14 @@
 
 [路线图](../../ROADMAP.md)要求一份真实原文及对应行情、人工事实抽查和故障场景的集成证据。按[所有者在 #23 确认的范围](https://github.com/lse872317312010/QuantOs/issues/23#issuecomment-7301677227)，两份材料须在 **2026-11-30T06:46:08.775Z** 同时可读。11 月 30 日的 SPYBUSDT 报价不能用来判断 10 月 28 日声明发布时的市场反应。
 
+## 2026-12-23 所有者验收决定
+
+项目所有者已明确确认 **P1 验收通过**。本次决定对应 [#124](https://github.com/lse872317312010/QuantOs/pull/124) 合入后的交付。验收基线为主线 [`33dd7b9`](https://github.com/lse872317312010/QuantOs/commit/33dd7b9e4ce603be8077ac7f29a50143f059ff63)，[该提交的 CI](https://github.com/lse872317312010/QuantOs/actions/runs/51360162954/job/158678028909) 通过 Ruff 和 998 项测试。下一阶段 P2 尚未验收。
+
+- **历史依据。** [#52 的正文归档](https://github.com/lse872317312010/QuantOs/pull/52)与 [#56 的配对行情](https://github.com/lse872317312010/QuantOs/pull/56)记录了 #23 指定的共同截止点。12 月三批现场回放与本次临时归档只作补充。
+- **复核留项。** 交付环境缺少 11 月 30 日的 `statements.duckdb` 和 `live_snapshot.csv`，分项程序返回 2。未取得原机重跑结果。本次验收未附三项事实抽查和两类来源许可、费用的逐项回执。[人工核对表](#人工核对记录)保留待核状态，原始机器报告不变。
+- **适用边界。** 沿用既有公开只读范围。未授权新增采集、分发、外部处理、付费、部署或交易。没有作出市场反应或投资有效性判断。若需更正本次记录，另开文档 PR 并保留原决定及证据。
+
 ## 在保存原件的机器复核
 
 在已安装项目开发和研究依赖的仓库根目录执行。只使用自己保管的可信本地原件。先正常关闭原库的写入程序，确认写入已完成。保留原文件和 WAL，按[原件联读步骤](../research/014-p1-pair-replay.md)查明任何未完成的写入。数据库文件须为单一链接的普通文件，文件别名可能隐藏对应的 WAL。数据库引擎只打开临时副本。复核不需要账户、密钥、外部模型或网络。
@@ -27,7 +35,7 @@ python tools/review_p1.py --originals data/p1-fomc --body /path/to/p1-fomc-body.
 
 | 退出码 | 含义 |
 | --- | --- |
-| 0 | 已核对历史联读和全部主动提供的材料。仍需人工核对和阶段决定。 |
+| 0 | 已核对历史联读和全部主动提供的材料。人工记录与阶段决定另存。 |
 | 1 | 校验不符、读取失败或指定的补充材料缺失。即使历史件也缺失，优先返回 1，逐项结果保留。 |
 | 2 | 历史目录未提供或缺少所需原件。参数格式错误也返回 2，这种情况只显示用法，不生成报告。 |
 
@@ -71,7 +79,7 @@ python tools/review_p1.py --originals data/p1-fomc --body /path/to/p1-fomc-body.
 
 ## 人工核对记录
 
-对照 [Board of Governors of the Federal Reserve System 的 2026-10-28 声明](https://www.federalreserve.gov/newsevents/pressreleases/monetary20261028a.htm)及已核验的同版本正文。按 `fomc-html-paragraph-v1` 的非空段落编号定位。页头、导航和空白段落不计入。保留核对时间、审阅人、版本、各项结论及差异。程序不会代填。
+对照 [Board of Governors of the Federal Reserve System 的 2026-10-28 声明](https://www.federalreserve.gov/newsevents/pressreleases/monetary20261028a.htm)及已核验的同版本正文。按 `fomc-html-paragraph-v1` 的非空段落编号定位。页头、导航和空白段落不计入。保留核对时间、审阅人、版本、各项结论及差异。下表供原件持有人另行记录。“待核”表示此处没有对应的逐项回执。
 
 | 位置 | 核对的事实 | 人工记录 |
 | --- | --- | --- |

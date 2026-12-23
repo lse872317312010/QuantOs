@@ -27,10 +27,10 @@ Automatic order submission and autonomous capital allocation are not the product
 
 | 路径 | 当前能力 | 下一项验收 |
 | --- | --- | --- |
-| 人工审阅 | 行情时点快照与资料引用进入证据收集，独立风险检查参与决策合成，输出审阅快照和 Markdown 简报。 | 按 P1 核验来源和现场连接健康。 |
+| 人工审阅 | 行情时点快照与资料引用进入证据收集，独立风险检查参与决策合成，输出审阅快照和 Markdown 简报。 | 按 P2 核验时点检索，回查支持材料和反证的原文。 |
 | 投资学习 | 假设、预测和结果类型已实现，可校验依据是否在登记时可用、结果是否成熟。 | 按 P2–P5 接通反证检索、事务登记、独立验证和真实到期复盘。 |
 
-运行和验收状态见 [ROADMAP.md](ROADMAP.md)。
+P0 和 [P1](docs/architecture/p1-acceptance.md) 已由所有者验收。P2 为下一门槛。运行和验收状态见 [ROADMAP.md](ROADMAP.md)。
 
 ## Core packages
 
