@@ -114,9 +114,11 @@ def _gate_number(field: str, raw: Any) -> int | float:
         return int(number)
     if field in ("positive_oos_fold_rate", "train_fdr_q_value") and not 0 <= number <= 1:
         raise ValueError(f"promotion gate {field} must be between 0 and 1")
-    if field == "threshold_bps" and float(number) <= 0:
-        raise ValueError("promotion gate threshold_bps must be positive")
-    return float(number)
+    value = float(number)
+    # Gate cells use the decimal spelling of the writer's Float64 thresholds.
+    if field == "threshold_bps" and (value <= 0 or Decimal(str(value)) != number):
+        raise ValueError("invalid or lossy promotion gate threshold_bps")
+    return value
 
 
 class BStocksResearchGateEvidenceProvider:
@@ -164,15 +166,15 @@ class BStocksResearchGateEvidenceProvider:
         cells = frame.filter(
             (pl.col("market_session") == str(context["market_session"]))
             & (pl.col("preferred_side") == str(context["preferred_side"]))
-            & (pl.col("threshold_bps").cast(pl.Float64, strict=False) == threshold)
         )
         matched = []
         for cell in cells.iter_rows(named=True):
             try:
                 saved_horizon = _gate_number("horizon_s", cell["horizon_s"])
+                saved_threshold = _gate_number("threshold_bps", cell["threshold_bps"])
             except ValueError:
                 continue  # An invalid key cannot identify this cell.
-            if saved_horizon == horizon:
+            if saved_horizon == horizon and saved_threshold == threshold:
                 matched.append(cell)
         if not matched:
             return ()
@@ -216,6 +218,8 @@ class BStocksResearchGateEvidenceProvider:
 
         side = str(context["preferred_side"])
         if state == "RESEARCH_CANDIDATE":
+            if side not in ("LONG", "SHORT"):
+                raise ValueError("invalid promotion gate preferred_side")
             directional_score = confidence if side == "LONG" else -confidence
         else:
             directional_score = 0.0

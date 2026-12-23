@@ -51,7 +51,10 @@ All thresholds are CLI-configurable and persisted into analysis_config.json.
 ## Reading a saved gate
 
 The evidence provider selects one session, side, positive whole-second horizon
-and exact positive threshold. Duplicate cells are ambiguous. The selected
+and exact positive threshold. Thresholds must round-trip through the report's
+Float64 decimal representation. Equivalent spellings such as `10.0` and `1e1`
+match. A candidate may only give direction for `LONG` or `SHORT`.
+Duplicate cells are ambiguous. The selected
 `available_at` must include seconds and a UTC offset (`Z` or `±HH:MM`). Extra
 fractional digits beyond microseconds must be zero. A future row contributes
 no evidence until its UTC availability time.

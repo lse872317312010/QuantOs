@@ -110,3 +110,22 @@ def test_sparse_gate_preserves_defaults_and_neutral_states(tmp_path):
     assert collect(short, preferred_side="SHORT")[0].directional_score == -0.8
     unknown = collect(reader(tmp_path, dict(ROW, research_state="UNKNOWN")))[0]
     assert (unknown.confidence, unknown.directional_score) == (0.1, 0.0)
+
+
+def test_decimal_thresholds_that_collapse_to_the_same_float_do_not_alias(tmp_path):
+    rounded = Decimal("10.000000000000000000001")
+    provider = reader(tmp_path, dict(ROW, threshold_bps=rounded))
+    assert collect(provider) == ()
+    with pytest.raises(ValueError, match="threshold_bps"):
+        collect(reader(tmp_path, ROW), threshold_bps=rounded)
+    # Equivalent decimal forms are still one threshold.
+    exact = reader(tmp_path, dict(ROW, threshold_bps="1e1", positive_oos_fold_rate=0.75))
+    assert collect(exact, threshold_bps=Decimal("10.00"))[0].confidence == 0.75
+
+
+def test_an_unknown_candidate_side_cannot_default_to_short(tmp_path):
+    provider = reader(tmp_path, dict(ROW, preferred_side="HOLD"))
+    assert collect(provider) == ()
+    assert collect(provider, NOW - timedelta(microseconds=1), preferred_side="HOLD") == ()
+    with pytest.raises(ValueError, match="preferred_side"):
+        collect(provider, preferred_side="HOLD")
