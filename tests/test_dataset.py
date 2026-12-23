@@ -55,3 +55,17 @@ def test_append_to_old_stream_schema_preserves_provable_sample_time(tmp_path):
     assert len(target.read_text().splitlines()[1].split(",")) == len(old_columns)
     with pytest.raises(ValueError, match="schema mismatch"):
         append_snapshot_csv([replace(sample, book_update_id=None)], target)
+
+
+@pytest.mark.parametrize("bad_id", [True, -1, 1.5, "missing", 2**63])
+def test_bad_update_id_cannot_discard_receipt_in_legacy_batch(tmp_path, bad_id):
+    from dataclasses import fields
+
+    sample = replace(observation(), book_update_id=19, available_timestamp_ms=200)
+    target = tmp_path / "old.csv"
+    columns = [f.name for f in fields(sample) if f.name != "available_timestamp_ms"]
+    target.write_text(",".join(columns) + "\n")
+    before = target.read_bytes()
+    with pytest.raises(ValueError, match="schema mismatch"):
+        append_snapshot_csv([sample, replace(sample, book_update_id=bad_id)], target)
+    assert target.read_bytes() == before

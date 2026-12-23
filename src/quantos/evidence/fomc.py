@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from hashlib import sha256
 from typing import Any
 
 from quantos.contracts import Evidence, EvidenceDomain
+from quantos.data.catalog import SourceAvailabilityError
 from quantos.data.fomc import SOURCE_FAMILY, FomcArchive, StatementVersion
 from quantos.learning import EvidenceLink, EvidenceRole, KnowledgeKind
 
@@ -48,8 +49,12 @@ class FomcStatementEvidenceProvider:
     ) -> tuple[Evidence, ...]:
         version = self.archive.as_of(self.canonical_uri, as_of)
         summary = version.paragraph(self.paragraph_number)
-        link = self._link(version)
-        return (Evidence(
+        return (self._observation(version, summary, self._link(version)),)
+
+    def _observation(
+        self, version: StatementVersion, summary: str, link: EvidenceLink,
+    ) -> Evidence:
+        return Evidence(
             domain=EvidenceDomain.EVENT,
             source=self.name,
             summary=summary,
@@ -75,4 +80,20 @@ class FomcStatementEvidenceProvider:
                 "kind": link.kind.value,
                 "role": link.role.value,
             },
-        ),)
+        )
+
+
+def resolve_fomc_link(archive: FomcArchive, link: EvidenceLink, *, as_of: datetime) -> Evidence:
+    """Replay a saved observation without a snapshot, paragraph number or latest-version fallback.
+
+    A hypothesis can use the observation as support or counterevidence. Its role
+    belongs to that hypothesis. The source always returns neutral context.
+    """
+    version = archive.as_of(link.source_uri, as_of, version_id=link.content_sha256)
+    expected = replace(link, role=EvidenceRole.CONTEXT)
+    for number, summary in enumerate(version.paragraphs(), start=1):
+        provider = FomcStatementEvidenceProvider(archive, version.canonical_uri, number)
+        candidate = provider._link(version)
+        if candidate == expected:
+            return provider._observation(version, summary, candidate)
+    raise SourceAvailabilityError("FOMC citation does not match the archived observation")

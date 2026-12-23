@@ -38,23 +38,43 @@ class HoldoutSplit:
 
 
 def _matched_holding_ms(outcomes: pl.DataFrame) -> pl.Expr:
-    target_ms = pl.col("horizon_s") * 1_000
-    has_lag = "forward_match_lag_ms" in outcomes.columns
-    lag = pl.col("forward_match_lag_ms")
-    if MATCHED_EXIT_MS in outcomes.columns and "observed_timestamp_ms" in outcomes.columns:
-        duration = pl.col(MATCHED_EXIT_MS) - pl.col("observed_timestamp_ms")
+    schema = outcomes.schema
+    maximum = 2**63 - 1
+
+    def whole(name: str) -> pl.Expr:
+        # Accept only nonnegative Int64 values, then widen before arithmetic.
+        # Float clocks must be whole and still distinguish adjacent integers.
+        dtype = schema.get(name, pl.Null)
+        value = pl.col(name)
+        if dtype.is_float():
+            limit = 2**24 if dtype == pl.Float32 else 2**53
+            value = pl.when((value < limit) & (value == value.floor())).then(value)
+        elif not dtype.is_integer():
+            return pl.lit(None, dtype=pl.Int128)
+        integer = value.cast(pl.Int64, strict=False)
+        return pl.when(integer >= 0).then(integer.cast(pl.Int128))
+
+    entry = "observed_timestamp_ms"
+    lag = "forward_match_lag_ms"
+    target_ms = whole("horizon_s") * 1_000
+    if MATCHED_EXIT_MS in schema and entry in schema:
+        duration = whole(MATCHED_EXIT_MS) - whole(entry)
         valid = duration >= target_ms
-        if has_lag:
-            valid &= lag.is_null() | (duration == target_ms + lag)
-    elif has_lag:
-        # Older exports retained the offset from the target to the matched quote.
-        duration = target_ms + lag
-        valid = lag >= 0
-        if MATCHED_EXIT_MS in outcomes.columns:
-            valid &= pl.col(MATCHED_EXIT_MS).is_not_null()
+        if lag in schema:
+            # Only a genuinely absent lag can defer to the two recorded clocks.
+            valid &= pl.col(lag).is_null() | (duration == target_ms + whole(lag))
+    elif lag in schema:
+        # Older exports can reconstruct the duration from lag alone. Any
+        # retained endpoint must also allow the other one to fit the clock.
+        duration = target_ms + whole(lag)
+        valid = duration <= maximum
+        if MATCHED_EXIT_MS in schema:
+            valid &= whole(MATCHED_EXIT_MS) >= duration
+        elif entry in schema:
+            valid &= whole(entry) + duration <= maximum
     else:
         return pl.lit(None, dtype=pl.Float64)
-    return pl.when((target_ms > 0) & duration.is_finite() & valid).then(duration)
+    return pl.when((target_ms > 0) & valid).then(duration)
 
 
 def apply_cost_model(outcomes: pl.DataFrame, model: CostModel) -> pl.DataFrame:

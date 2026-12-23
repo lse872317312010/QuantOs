@@ -4,17 +4,19 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
+from math import isfinite
 from pathlib import Path
+from re import fullmatch
 from typing import Any
 
 import polars as pl
 
+from bstocks_alpha.capture_time import ISO_CAPTURE_PATTERN
 from quantos.contracts import Evidence, EvidenceDomain
 from quantos.data import DataQualityState, MarketSnapshot
 
-
-def _float(value: Any) -> float:
-    return float(value)
+from .features.basis import quote_basis
 
 
 class BStocksBasisEvidenceProvider:
@@ -40,16 +42,11 @@ class BStocksBasisEvidenceProvider:
         if any(snapshot.values.get(key) is None for key in required):
             return ()
 
-        bid = _float(snapshot.values["book_bid"])
-        ask = _float(snapshot.values["book_ask"])
-        reference = _float(snapshot.values["reference_price"])
-        if bid <= 0 or ask < bid or reference <= 0:
-            raise ValueError("invalid bStocks book/reference values")
-
-        mid = (bid + ask) / 2.0
-        basis_bps = (mid / reference - 1.0) * 10_000.0
-        long_edge_bps = (reference / ask - 1.0) * 10_000.0
-        short_edge_bps = (bid / reference - 1.0) * 10_000.0
+        quote = quote_basis(
+            snapshot.values["book_bid"], snapshot.values["book_ask"], snapshot.values["reference_price"]
+        )
+        long_edge_bps = quote.long_edge_bps
+        short_edge_bps = quote.short_edge_bps
 
         if long_edge_bps >= short_edge_bps:
             stance = "LONG"
@@ -82,7 +79,7 @@ class BStocksBasisEvidenceProvider:
                 directional_score=directional_score,
                 metadata={
                     "instrument": instrument,
-                    "basis_bps": basis_bps,
+                    "basis_bps": quote.basis_bps,
                     "long_edge_bps": long_edge_bps,
                     "short_edge_bps": short_edge_bps,
                     "preferred_side": stance,
@@ -90,6 +87,31 @@ class BStocksBasisEvidenceProvider:
                 },
             ),
         )
+
+
+def _gate_number(field: str, raw: Any) -> int | float:
+    """Check the original decimal before rounding to the report's numeric type."""
+    text = str(raw)
+    if not text.isascii() or "_" in text:  # Decimal silently drops underscores.
+        raise ValueError(f"invalid promotion gate {field}")
+    try:
+        number = Decimal(text)
+    except InvalidOperation:
+        raise ValueError(f"invalid promotion gate {field}") from None
+    if not number.is_finite() or not isfinite(float(number)):
+        raise ValueError(f"non-finite promotion gate {field}")
+    if field in ("horizon_s", "selected_folds", "test_market_dates"):
+        minimum = 1 if field == "horizon_s" else 0
+        if number != number.to_integral_value() or not minimum <= number < 2**63:
+            raise ValueError(f"invalid promotion gate {field}")
+        return int(number)
+    if field in ("positive_oos_fold_rate", "train_fdr_q_value") and not 0 <= number <= 1:
+        raise ValueError(f"promotion gate {field} must be between 0 and 1")
+    value = float(number)
+    # Gate cells use the decimal spelling of the writer's Float64 thresholds.
+    if field == "threshold_bps" and (value <= 0 or Decimal(str(value)) != number):
+        raise ValueError("invalid or lossy promotion gate threshold_bps")
+    return value
 
 
 class BStocksResearchGateEvidenceProvider:
@@ -116,7 +138,8 @@ class BStocksResearchGateEvidenceProvider:
         if any(key not in context for key in required_context):
             return ()
 
-        frame = pl.read_csv(self.path, raise_if_empty=False)
+        # Inference can round a fractional horizon or an out-of-range rate.
+        frame = pl.read_csv(self.path, raise_if_empty=False, infer_schema=False)
         if frame.is_empty():
             return ()
         required_columns = {
@@ -131,25 +154,52 @@ class BStocksResearchGateEvidenceProvider:
         if "available_at" not in frame.columns:
             raise ValueError("promotion gate lacks available_at; rerun bstocks-analyze from observations")
 
-        matched = frame.filter(
-            (pl.col("horizon_s") == int(context["horizon_s"]))
-            & (pl.col("market_session") == str(context["market_session"]))
+        horizon = _gate_number("horizon_s", context["horizon_s"])
+        threshold = _gate_number("threshold_bps", context["threshold_bps"])
+        cells = frame.filter(
+            (pl.col("market_session") == str(context["market_session"]))
             & (pl.col("preferred_side") == str(context["preferred_side"]))
-            & (pl.col("threshold_bps") == float(context["threshold_bps"]))
         )
-        if matched.is_empty():
+        matched = []
+        for cell in cells.iter_rows(named=True):
+            try:
+                saved_horizon = _gate_number("horizon_s", cell["horizon_s"])
+                saved_threshold = _gate_number("threshold_bps", cell["threshold_bps"])
+            except ValueError:
+                continue  # An invalid key cannot identify this cell.
+            if saved_horizon == horizon and saved_threshold == threshold:
+                matched.append(cell)
+        if not matched:
             return ()
-        if matched.height != 1:
+        if len(matched) != 1:
             raise ValueError("ambiguous promotion gate: expected one row per research cell")
-        row = matched.row(0, named=True)
-        available_at = datetime.fromisoformat(row["available_at"])
-        if available_at.utcoffset() is None or as_of.utcoffset() is None:
-            raise ValueError("promotion gate availability and as_of must be timezone-aware")
-        available_at = available_at.astimezone(UTC)
+        row = matched[0]
+        timestamp = row["available_at"]
+        if not timestamp or not fullmatch(ISO_CAPTURE_PATTERN, timestamp):
+            raise ValueError("promotion gate available_at must be a lossless timezone-aware timestamp")
+        try:
+            available_at = datetime.fromisoformat(timestamp).astimezone(UTC)
+        except (ValueError, OverflowError):
+            raise ValueError("invalid promotion gate available_at") from None
+        if as_of.utcoffset() is None:
+            raise ValueError("promotion gate as_of must be timezone-aware")
         if available_at > as_of.astimezone(UTC):
             return ()
+
+        # Inspect metrics only after the selected report is available.
+        metrics = {}
+        for key in (
+            "selected_folds",
+            "test_market_dates",
+            "mean_oos_daily_net_bps",
+            "median_oos_daily_net_bps",
+            "positive_oos_fold_rate",
+            "train_fdr_q_value",
+        ):
+            if key in row:
+                metrics[key] = _gate_number(key, row[key]) if row[key] is not None else None
         state = str(row["research_state"])
-        positive_rate = row.get("positive_oos_fold_rate")
+        positive_rate = metrics.get("positive_oos_fold_rate")
         confidence = {
             "RESEARCH_CANDIDATE": float(positive_rate) if positive_rate is not None else 0.8,
             "OOS_WEAK": 0.35,
@@ -161,6 +211,8 @@ class BStocksResearchGateEvidenceProvider:
 
         side = str(context["preferred_side"])
         if state == "RESEARCH_CANDIDATE":
+            if side not in ("LONG", "SHORT"):
+                raise ValueError("invalid promotion gate preferred_side")
             directional_score = confidence if side == "LONG" else -confidence
         else:
             directional_score = 0.0
@@ -169,21 +221,12 @@ class BStocksResearchGateEvidenceProvider:
             "instrument": instrument,
             "model_scope": "bstocks-cross-sectional",
             "research_state": state,
-            "horizon_s": int(context["horizon_s"]),
+            "horizon_s": horizon,
             "market_session": str(context["market_session"]),
             "preferred_side": side,
-            "threshold_bps": float(context["threshold_bps"]),
+            "threshold_bps": threshold,
+            **metrics,
         }
-        for key in (
-            "selected_folds",
-            "test_market_dates",
-            "mean_oos_daily_net_bps",
-            "median_oos_daily_net_bps",
-            "positive_oos_fold_rate",
-            "train_fdr_q_value",
-        ):
-            if key in row:
-                metadata[key] = row[key]
 
         return (
             Evidence(

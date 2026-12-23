@@ -8,7 +8,9 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from hashlib import file_digest
 from pathlib import Path
+from stat import S_ISREG
 from typing import Any
 
 import duckdb
@@ -19,13 +21,75 @@ _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 class SourceAvailabilityError(ValueError):
-    """The source lacks a verifiable clock for point-in-time queries."""
+    """The source cannot supply a verifiable point-in-time result."""
+
+
+@contextmanager
+def _parquet_read(source_id: str, operation: str) -> Iterator[None]:
+    """Isolate input failures without hiding query errors or engine interruptions."""
+    try:
+        yield
+    except duckdb.Error as exc:
+        # DuckDB 1.5.6 exposes some Parquet metadata/page decoding failures
+        # as a plain Error, not an IOException or InvalidInputException.
+        protocol_error = type(exc) is duckdb.Error and str(exc).startswith("TProtocolException:")
+        if not protocol_error and not isinstance(
+            exc, (duckdb.IOException, duckdb.InvalidInputException, duckdb.SerializationException)
+        ):
+            raise
+        raise SourceAvailabilityError(
+            f"{source_id} cannot {operation} its Parquet dataset"
+        ) from exc
 
 
 @dataclass(frozen=True, slots=True)
 class RegisteredSource:
     source: DataSource
     parquet_path: str | None
+
+
+def _pinned_file(source: DataSource, path: str | Path | None) -> tuple[Path, str] | None:
+    if "parquet_sha256" not in source.metadata:
+        return None
+    expected = source.metadata["parquet_sha256"]
+    if not isinstance(expected, str) or not re.fullmatch("[0-9a-f]{64}", expected):
+        raise SourceAvailabilityError(f"{source.source_id} has an invalid Parquet SHA-256")
+    # DuckDB can expand a literal directory like data[1] to a different file.
+    if path is None or not Path(path).is_absolute() or any(c in str(path) for c in "*?["):
+        raise SourceAvailabilityError(f"{source.source_id} needs one literal absolute Parquet path")
+    return Path(path), expected
+
+
+@contextmanager
+def _verified_parquet(registration: RegisteredSource) -> Iterator[None]:
+    """Check a pinned local file before reading and detect replacement during the query."""
+    pin = _pinned_file(registration.source, registration.parquet_path)
+    if pin is None:
+        yield
+        return
+    path, expected = pin
+    source_id = registration.source.source_id
+
+    def identity() -> tuple[int, ...]:
+        try:
+            info = path.lstat()
+        except OSError as exc:
+            raise SourceAvailabilityError(f"{source_id} cannot inspect its Parquet file") from exc
+        if not S_ISREG(info.st_mode):
+            raise SourceAvailabilityError(f"{source_id} needs a regular Parquet file")
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    before = identity()
+    try:
+        with path.open("rb") as stream:
+            actual = file_digest(stream, "sha256").hexdigest()
+    except OSError as exc:
+        raise SourceAvailabilityError(f"{source_id} cannot verify its Parquet file") from exc
+    if actual != expected:
+        raise SourceAvailabilityError(f"{source_id} Parquet SHA-256 mismatch")
+    yield
+    if identity() != before:
+        raise SourceAvailabilityError(f"{source_id} Parquet file changed during read")
 
 
 class AnalyticalCatalog:
@@ -97,6 +161,7 @@ class AnalyticalCatalog:
         self, source: DataSource, *, parquet_path: str | Path | None = None,
         connection: duckdb.DuckDBPyConnection | None = None,
     ) -> None:
+        _pinned_file(source, parquet_path)
         with self.connection(connection) as con:
             con.execute(
                 """
@@ -237,14 +302,12 @@ class AnalyticalCatalog:
             raise ValueError("registration belongs to a different source")
         parquet_path = registration.parquet_path
         metadata = registration.source.metadata
-        with self.connection() as con:
+        with _verified_parquet(registration), self.connection() as con:
             availability = metadata.get("availability_column", "ts_received")
             sequence = metadata.get("sequence_column")
             self._require_identifier(availability)
-            try:
+            with _parquet_read(source_id, "open"):
                 fields = con.execute("DESCRIBE SELECT * FROM read_parquet(?)", [parquet_path]).fetchall()
-            except (duckdb.IOException, duckdb.InvalidInputException) as exc:
-                raise SourceAvailabilityError(f"{source_id} cannot open its Parquet dataset") from exc
             schema = {row[0]: row[1] for row in fields}
             for clock in (timestamp_column, availability):
                 if schema.get(clock) != "TIMESTAMP WITH TIME ZONE":
@@ -279,9 +342,10 @@ class AnalyticalCatalog:
                 WHERE {" AND ".join(where)}
                 ORDER BY {", ".join(order)} LIMIT ?
             """
-            result = con.execute(query, params)
-            names = [description[0] for description in result.description]
-            return [dict(zip(names, row, strict=True)) for row in result.fetchall()]
+            with _parquet_read(source_id, "read"):
+                result = con.execute(query, params)
+                names = [description[0] for description in result.description]
+                return [dict(zip(names, row, strict=True)) for row in result.fetchall()]
 
     @staticmethod
     def _require_identifier(value: str) -> None:

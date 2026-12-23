@@ -29,6 +29,17 @@ We store:
 This makes stale-reference regimes measurable instead of silently treating every reference price
 as equally fresh.
 
+REST snapshots only pair a reference with its requested instrument. An omitted optional
+symbol is allowed. An explicit mismatch, invalid book or conflicting books for one symbol
+fail that symbol without discarding valid neighbours. Equal numeric repeats are harmless.
+The book receipt and successive reference receipts use the local UTC clock. A reply before
+the latest receipt in this batch is rejected until the clock catches up.
+
+Snapshot and current basis evidence use the same calculations. Prices must be finite,
+positive numbers and the ask must be at least the bid. Overflow in a derived value also
+rejects the quote. Preserve affected old files and reports for comparison. No check here
+reconstructs the true symbol or receipt time of an earlier mispaired row.
+
 A large raw basis or gross edge is not automatically alpha. It can reflect stale reference data,
 an underlying-market closure, fees, a wide bStock spread, temporary market impact, unavailable
 borrow, or genuine price discovery.

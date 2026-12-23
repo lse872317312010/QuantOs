@@ -2,6 +2,7 @@
 
 import json
 from datetime import UTC, datetime
+from pathlib import Path
 
 import duckdb
 import pytest
@@ -13,6 +14,7 @@ from quantos.data import (
     DataSource,
     SnapshotBuilder,
     SnapshotSourceQuery,
+    catalog_health,
 )
 from quantos.data.catalog import SourceAvailabilityError
 from quantos.decision import DecisionJournal, RuleBasedDecisionSynthesizer
@@ -25,19 +27,51 @@ def _reject_constant(token: str) -> None:
     raise ValueError(f"nonstandard JSON constant: {token}")
 
 
+def _damage_parquet(path: Path, damage: str) -> bytes:
+    original = path.read_bytes()
+    if damage == "truncated":
+        path.write_bytes(original[:-8])
+        return original
+    if damage == "event-page":
+        with duckdb.connect() as con:
+            offset = con.execute(
+                "SELECT data_page_offset FROM parquet_metadata(?) "
+                "WHERE path_in_schema = 'ts_event'", [str(path)]
+            ).fetchone()[0]
+    else:
+        # The final eight bytes contain the metadata length and magic.
+        offset = len(original) - 8 - int.from_bytes(original[-8:-4], "little")
+    with path.open("r+b") as stream:
+        stream.seek(offset)
+        stream.write(bytes(8))
+    if damage == "event-page":
+        # Only the data read should fail, not the initial schema inspection.
+        with duckdb.connect() as con:
+            con.execute("DESCRIBE SELECT * FROM read_parquet(?)", [str(path)]).fetchall()
+    return original
+
+
 @pytest.mark.parametrize(
-    ("missing", "bad_value"),
+    ("missing", "bad_value", "damage"),
     [
-        ("bid", None),
-        ("instrument_id", None),
-        (None, "NULL"),
-        (None, "'NaN'"),
-        (None, "'Infinity'"),
-        (None, "'-Infinity'"),
+        ("bid", None, None),
+        ("instrument_id", None, None),
+        (None, "NULL", None),
+        (None, "'NaN'", None),
+        (None, "'Infinity'", None),
+        (None, "'-Infinity'", None),
+        (None, None, "event-page"),
+        (None, None, "footer"),
+        (None, None, "truncated"),
     ],
-    ids=["missing-bid", "missing-id", "null", "nan", "positive-inf", "negative-inf"],
+    ids=[
+        "missing-bid", "missing-id", "null", "nan", "positive-inf", "negative-inf",
+        "event-page", "footer", "truncated",
+    ],
 )
-def test_source_fault_is_unavailable_without_erasing_other_sources(tmp_path, missing, bad_value):
+def test_source_fault_is_unavailable_without_erasing_other_sources(
+    tmp_path, missing, bad_value, damage,
+):
     catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
     cutoff = datetime(2026, 11, 25, 10, tzinfo=UTC)
     fields = {
@@ -57,13 +91,21 @@ def test_source_fault_is_unavailable_without_erasing_other_sources(tmp_path, mis
         )
         with duckdb.connect() as con:
             con.execute(f"COPY (SELECT {projection}) TO ? (FORMAT PARQUET)", [str(parquet)])
+        if source_id == "broken" and damage:
+            original = _damage_parquet(parquet, damage)
         catalog.register_source(
             DataSource(source_id, "fixture", "quotes", "market", expected_interval_s=1),
             parquet_path=parquet,
         )
 
-    if missing is not None:
-        with pytest.raises(SourceAvailabilityError, match=missing):
+    if damage:
+        reports = {r.source_id: r for r in catalog_health(catalog, as_of=cutoff)}
+        assert reports["broken"].state is DataQualityState.UNAVAILABLE
+        assert reports["good"].state is DataQualityState.HEALTHY
+        assert str(tmp_path) not in reports["broken"].issues[0]
+
+    if missing is not None or damage:
+        with pytest.raises(SourceAvailabilityError, match=missing or "Parquet"):
             catalog.query_as_of(
                 "broken",
                 as_of=cutoff,
@@ -86,7 +128,8 @@ def test_source_fault_is_unavailable_without_erasing_other_sources(tmp_path, mis
     by_source = {report.source_id: report for report in snapshot.quality}
     assert by_source["broken"].state is DataQualityState.UNAVAILABLE
     assert by_source["broken"].freshness_s is None
-    assert (missing or "bid") in by_source["broken"].issues[0]
+    expected_issue = "Parquet" if damage else (missing or "bid")
+    assert expected_issue in by_source["broken"].issues[0]
     assert by_source["good"].state is DataQualityState.HEALTHY
 
     class StrongSignal:
@@ -151,3 +194,29 @@ def test_source_fault_is_unavailable_without_erasing_other_sources(tmp_path, mis
     assert blocked_entry["priority_score"] == 0
     assert blocked_entry["risk"]["blockers"] == list(candidate.risk.blockers)
     assert control_entry["risk"]["blockers"] == []
+
+    if damage:
+        (tmp_path / "broken.parquet").write_bytes(original)
+        restored = catalog_health(AnalyticalCatalog(catalog.path), as_of=cutoff)
+        assert {r.source_id: r.state for r in restored} == {
+            "broken": DataQualityState.HEALTHY,
+            "good": DataQualityState.HEALTHY,
+        }
+        assert journal.entries()[0]["candidates"][0]["state"] == "BLOCKED"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        duckdb.InterruptException("interrupted"),
+        duckdb.OutOfMemoryException("out of memory"),
+        duckdb.BinderException("invalid query"),
+        duckdb.Error("unclassified engine error"),
+    ],
+)
+def test_unrelated_engine_failures_are_not_reported_as_missing_data(error):
+    from quantos.data.catalog import _parquet_read
+
+    with pytest.raises(type(error)) as caught, _parquet_read("fixture", "read"):
+        raise error
+    assert caught.value is error

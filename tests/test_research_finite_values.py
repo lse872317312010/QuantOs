@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime
 
 import polars as pl
@@ -77,3 +78,111 @@ def test_overflow_from_finite_prices_keeps_match_but_leaves_return_unscored():
     assert first["forward_trade_return_bps"] is None
     assert first["forward_mid_return_bps"] is None
     assert first["basis_convergence_bps"] == 0.0
+
+
+def test_research_rejects_conflicting_pair_clocks_before_matching():
+    rows = [
+        observation(0, reference_timestamp_ms=T0),
+        observation(1000, reference_timestamp_ms=T0 + 1001),
+        observation(1020, reference_timestamp_ms=T0 + 1000),
+        observation(1040, reference_timestamp_ms=None),
+        observation(1100, reference_timestamp_ms=T0 + 1090, reference_lag_ms=10),
+    ]
+    signals = prepare_signals(pl.DataFrame(rows))
+    assert signals["observed_timestamp_ms"].to_list() == [T0, T0 + 1100]
+    for tolerance, expected in [(99, None), (100, 100)]:
+        result = forward_outcomes(signals, horizons_s=(1,), max_match_lag_ms=tolerance)
+        assert result["forward_match_lag_ms"].to_list() == [expected, None]
+
+
+def test_csv_clock_inference_cannot_make_late_exits_eligible(tmp_path):
+    source, target = tmp_path / "capture.csv", tmp_path / "run"
+    rows = []
+    for delay, suffix in [(0, ""), (1000, ".4"), (1020, ".0000000000001"), (1100, ".00")]:
+        rows.append(observation(
+            delay, available_timestamp_ms=f"{T0 + delay}{suffix}", book_update_id=42,
+        ))
+    pl.DataFrame(rows).write_csv(source)
+    analyze_file(source, target, horizons_s=(1,), max_match_lag_ms=100)
+    saved = pl.read_parquet(target / "signals.parquet")
+    assert saved["available_timestamp_ms"].to_list() == [T0, T0 + 1100]
+    outcomes = pl.read_parquet(target / "forward_outcomes.parquet")
+    assert outcomes["forward_match_lag_ms"].to_list() == [100, None]
+    config = json.loads((target / "analysis_config.json").read_text())
+    assert config["unverified_or_late_observations"] == 2
+    assert config["usable_observations"] == 2
+
+
+@pytest.mark.parametrize("field", [
+    "observed_timestamp_ms", "reference_timestamp_ms", "reference_lag_ms", "available_timestamp_ms",
+])
+def test_invalid_explicit_clock_never_falls_back_to_stream_id(tmp_path, field):
+    source, target = tmp_path / "capture.csv", tmp_path / "run"
+    row = observation(0, reference_timestamp_ms=T0, book_update_id=42)
+    row[field] = f"{row[field]}.0000000000001"
+    pl.DataFrame([row]).write_csv(source)
+    with pytest.raises(ValueError, match="No usable observations"):
+        analyze_file(source, target)
+    assert not target.exists()
+
+
+def test_only_an_exact_empty_csv_receipt_can_be_recovered_with_a_stream_id(tmp_path):
+    source, target = tmp_path / "capture.csv", tmp_path / "run"
+    samples = pl.DataFrame([
+        observation(i, book_update_id=42, available_timestamp_ms=text)
+        for i, text in enumerate(("", " ", "\t", "null", "nan", "N/A", f"{T0}.0000000001"))
+    ])
+    # An explicit empty string in memory is still invalid.
+    assert prepare_signals(samples).is_empty()
+    samples.write_csv(source, quote_style="always")
+    analyze_file(source, target, horizons_s=(1,))
+    signals = pl.read_parquet(target / "signals.parquet")
+    assert signals["observed_timestamp_ms"].to_list() == [T0]
+
+
+@pytest.mark.parametrize("include_event", [False, True], ids=["legacy-lag", "event"])
+def test_reference_must_be_valid_at_receipt_before_entry_or_exit(
+    tmp_path, include_event,
+):
+    path, target = tmp_path / "capture.csv", tmp_path / "research"
+    rows = []
+    for offset, age, book_age in [
+        (0, "1", "0"),
+        (1000, "11", "0"),  # event 1 ms after its supposed receipt
+        (1020, "10.00000000000000001", "0"),
+        (1030, "10", "0.00000000000000001"),
+        (1100, "10.0", "1.0"),  # valid at receipt, exactly at the tolerance
+    ]:
+        row = observation(
+            offset, reference_lag_ms=10, reference_receive_age_ms=age, book_age_ms=book_age,
+        )
+        if include_event:
+            row["reference_timestamp_ms"] = T0 + offset - 10
+        rows.append(row)
+    pl.DataFrame(rows).write_csv(path)
+    analyze_file(path, target, horizons_s=(1,), max_match_lag_ms=100)
+    retained = pl.read_parquet(target / "signals.parquet")
+    assert retained["observed_timestamp_ms"].to_list() == [T0, T0 + 1100]
+    assert retained["event_age_ms"].to_list() == [1, 10]
+    outcomes = pl.read_parquet(target / "forward_outcomes.parquet")
+    assert outcomes["forward_match_lag_ms"].to_list() == [100, None]
+    config = json.loads((target / "analysis_config.json").read_text())
+    assert config["unverified_or_late_observations"] == 3
+
+
+def test_disabling_freshness_filter_keeps_old_receipts_but_rejects_clock_conflicts():
+    rows = [
+        observation(0, reference_receive_age_ms=6000, reference_lag_ms=6000),
+        observation(1, reference_receive_age_ms=1, reference_lag_ms=0),
+        observation(2, reference_lag_ms=T0 + 3),  # negative event time
+        observation(3, reference_receive_age_ms=-1),
+        observation(4, book_age_ms=-1),
+    ]
+    signals = prepare_signals(pl.DataFrame(rows), max_event_age_ms=None)
+    assert signals["observed_timestamp_ms"].to_list() == [T0]
+
+
+def test_no_negative_book_receipt_even_if_freshness_filter_is_disabled():
+    rows = [observation(0, book_age_ms=T0), observation(1, book_age_ms=T0 + 2)]
+    signals = prepare_signals(pl.DataFrame(rows), max_event_age_ms=None)
+    assert signals["observed_timestamp_ms"].to_list() == [T0]

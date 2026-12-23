@@ -2,7 +2,7 @@
 
 ## 项目宪法与开发入口
 
-[CONSTITUTION.md](CONSTITUTION.md) 是仓库内部最高项目规范；分支提案须经所有者明确批准并合并默认分支才生效。开发前阅读 [AGENTS.md](AGENTS.md) 与 [CONTRIBUTING.md](CONTRIBUTING.md)，按 [ROADMAP.md](ROADMAP.md) 的验收顺序推进。
+[CONSTITUTION.md](CONSTITUTION.md) 是仓库内部最高项目规范。修宪提案按主线现行 C15 审核，合入默认分支后生效。开发前阅读 [AGENTS.md](AGENTS.md) 与 [CONTRIBUTING.md](CONTRIBUTING.md)，按 [ROADMAP.md](ROADMAP.md) 的验收顺序推进。
 
 主线是 **证据 → 可证伪假设 → 事前预测 → 验证 → 案例记忆 → 人工判断**。不重造通用基础设施，不默认自动交易，不将 CI 通过或历史曲线视为稳定收益证明。宪法和 PR 模板不等于已经启用 GitHub 服务端保护，也不代表实时服务已经运行。
 
@@ -23,26 +23,14 @@ Automatic order submission and autonomous capital allocation are not the product
 
 ## Architecture
 
-The platform is organized around a decision pipeline:
+[系统架构图与模块职责](docs/architecture/system-platform.md)说明两条路径如何共用同一套来源和证据。
 
-    source connectors
-        -> canonical data / storage
-        -> market state / features
-        -> research and model evidence
-        -> regime / risk / portfolio context
-        -> decision synthesis
-        -> analyst workspace / alerts
-        -> human decision
-        -> optional downstream action adapter
+| 路径 | 当前能力 | 下一项验收 |
+| --- | --- | --- |
+| 人工审阅 | 行情时点快照与资料引用进入证据收集，独立风险检查参与决策合成，输出审阅快照和 Markdown 简报。 | 按 P1 核验来源和现场连接健康。 |
+| 投资学习 | 假设、预测和结果类型已实现，可校验依据是否在登记时可用、结果是否成熟。 | 按 P2–P5 接通反证检索、事务登记、独立验证和真实到期复盘。 |
 
-The core output is not an order. It is an auditable decision snapshot containing evidence,
-confidence, risk, alternatives and timestamps.
-
-See:
-
-- `docs/architecture/system-platform.md`
-- `docs/decisions/0002-human-in-the-loop-platform.md`
-- `ROADMAP.md`
+运行和验收状态见 [ROADMAP.md](ROADMAP.md)。
 
 ## Core packages
 
@@ -118,9 +106,18 @@ It currently provides:
 7. repeated walk-forward out-of-sample validation;
 8. machine-readable research promotion states.
 
-This subsystem produces research evidence that will be adapted into the generic decision platform.
+The existing bStocks evidence providers expose paired quotes and time-stamped research promotion results to the review workspace.
 These are implemented research capabilities, not evidence of a continuously deployed service or
 validated investment performance. See the acceptance gates in `ROADMAP.md`.
+
+### Backtrader · 本地策略回测
+
+单标的 OHLC 历史探索。比较双均线或 CSV 中自定义持仓与买入持有，输出含费用、滑点、回撤和未成交信号的完整账目。仅模拟，不访问交易账户。
+
+    python -m pip install -e '.[backtest]'
+    quantos-backtest --input examples/backtrader_demo.csv --output sma.json
+
+参阅[样例、时间格式与验证边界](docs/research/013-backtrader.md)。双均线可调整短期、长期窗口。自定义信号用 `--strategy target`。添加 `--compare-costs` 可对比零成本、当前和双倍成本，保留每档成交和失败原因。
 
 ### Quick research run
 
@@ -169,7 +166,7 @@ the original observations, historical settings and a separately versioned replay
 
 优先完成可信的持续学习闭环，而不是同时扩大框架、市场或执行深度。复用现有平台，按 `ROADMAP.md` 的 P0–P6 顺序推进：正确性 → 一类获准资料 → 时序记忆 → 研究与登记 → 可复现验证 → 到期案例 → 有证据的扩展。
 
-连续学习协议仍须按其 PR 状态审查；文档、类型和测试不能替代实际数据接入、服务部署与端到端观察。当前架构层与已实现能力保留，不因路线调整重建第二个平台。
+学习协议已进入主线；持久登记和首个真实前向案例仍须按路线图验收。
 
 ## Design rules
 
@@ -220,7 +217,14 @@ Governance:
 
 Architecture:
 
-- `docs/architecture/system-platform.md`
+- [系统架构与记录职责](docs/architecture/system-platform.md)
+- [学习协议与验证流程](docs/architecture/continuous-learning.md)
+
+### P1 本地核验
+
+- [按 11 月 30 日的共同截止点核对声明原件和配对行情](docs/research/014-p1-pair-replay.md)
+- [从已保存的引用找回声明原段](docs/architecture/p1-fomc-citations.md)
+- [用 12 月实测包核对静止报价、接收时钟和连接记录](docs/research/015-p1-stream-replay.md)
 
 Architecture decisions:
 

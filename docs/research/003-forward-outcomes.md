@@ -22,12 +22,67 @@ For each valid session we classify:
 
 Using the actual close means early-close days are handled without hard-coding 16:00.
 
+## Pair availability for offline CSV research
+
+The CSV reader preserves the decimal text of the observation, availability,
+reference event, reference lag and both receipt ages until it checks for nonnegative whole
+milliseconds. Zero-only fractions are allowed. An explicit availability time
+must be no later than sampling. Only a missing value can use the legacy stream
+update ID fallback. If the reference event column exists, each row needs a
+valid timestamp and the recorded lag must equal sample time minus event time.
+For every row, including older inputs without an event column, require
+`reference_receive_age_ms <= reference_lag_ms <= observed_timestamp_ms`.
+The book receipt must also be at or after the Unix epoch.
+For example, a reference received 20 ms before sampling cannot be based on an
+event only 10 ms before sampling. Increasing the permitted age or waiting for
+a later exit leaves that conflict unresolved.
+
+For CSV input, `analyze_file` treats an empty `available_timestamp_ms` field
+as missing whether the writer leaves it bare or quotes it as `""`. The legacy
+fallback still requires a valid stream update ID. Whitespace, `null` and `nan`
+remain invalid receipt values. For in-memory frames, use a null for a missing
+receipt. An explicit empty string there remains invalid.
+
+The analysis excludes late, invalid or conflicting rows from both entries and
+exits and counts them once in `unverified_or_late_observations`. It keeps the
+existing match tolerance. Preserve the source and rerun affected analyses into
+a new directory. Previously saved signals or floating-point inputs may have
+lost precision. Rebuild from the original CSV before passing prepared rows
+to `forward_outcomes`. This historical analysis uses millisecond sample keys.
+Use the [catalog](../architecture/analytical-data-plane.md) for exact receipt
+queries including the ISO timestamp.
+
+When `observed_at_utc` is present, the analysis compares that instant in UTC
+with `observed_timestamp_ms` after truncating to milliseconds. It retains the
+original text. The collector's ISO timestamp needs a `Z` or `±HH:MM` offset.
+Invalid dates, leap seconds, nonzero digits beyond microseconds and conflicting
+sample times exclude the row even with a valid stream ID. Additional trailing
+zeros are lossless. Missing or blank ISO values leave the existing availability
+checks in force. Rerun from the original CSV to recheck prior signal and exit files.
+
 ## Forward matching
 
 For a signal at timestamp t and horizon H, the analysis finds the first same-symbol observation
 at or after t + H. The match must be no more than max_match_lag_ms after the requested target.
 This prevents a 1-second outcome from silently matching a quote many minutes later across a data
 gap.
+
+For prepared inputs, `observed_timestamp_ms` must contain positive integer UTC
+milliseconds. Two symbols can share a time. Repeated times for one symbol stop
+the run because arrival order cannot establish which quote to use. The matcher
+sorts the input once by time and reuses those exits across horizons. Before
+the grouped Polars join it checks adjacent exit and target times for reversals,
+including across chunks. Results remain ordered by observation time, symbol
+and horizon. An unmatched entry keeps a null exit and return.
+
+Each horizon is a positive whole number of seconds. The allowed delay is a
+nonnegative whole number of milliseconds. All observation times, target times
+and delays must fit signed 64-bit milliseconds. The output uses 64-bit integers
+for `horizon_s` so converting a long horizon to milliseconds preserves its value.
+Earlier runs with narrow or unsigned clocks could select a past quote after
+integer overflow. A 30-day horizon stored as a 32-bit integer could also leave
+a matched short without its borrow cost. Preserve those outputs and rerun from
+the verified original CSV into a new directory before using affected results.
 
 Research observations need finite bid, ask, mid, basis and all three convergence
 edge values. The CSV analysis drops rows with missing or non-finite values before

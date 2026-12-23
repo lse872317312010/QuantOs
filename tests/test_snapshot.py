@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -137,3 +137,37 @@ def test_observation_finds_positive_short_convergence_edge() -> None:
     )
     assert result.short_convergence_bps == pytest.approx(100.0)
     assert result.gross_convergence_edge_bps == pytest.approx(100.0)
+
+
+@pytest.mark.parametrize("bad_timestamp", [1001, 1000.1, True, -1])
+def test_bad_rest_reference_clock_is_a_per_symbol_failure(monkeypatch, bad_timestamp):
+    from bstocks_alpha import snapshot
+
+    clock = SimpleNamespace(now=lambda tz: datetime.fromtimestamp(1, tz))
+    monkeypatch.setattr(snapshot, "datetime", clock)
+    monkeypatch.setattr(snapshot, "book_tickers", lambda client: [
+        {"symbol": symbol, "bidPrice": 10, "askPrice": 12} for symbol in ("A", "B")
+    ])
+    monkeypatch.setattr(snapshot, "reference_price", lambda symbol, client: {
+        "referencePrice": 11, "timestamp": bad_timestamp if symbol == "A" else "1000",
+    })
+
+    batch = snapshot.collect_basis_snapshot([
+        BStockInstrument(symbol, symbol, "USDT", "TRADING", 1) for symbol in ("A", "B")
+    ])
+    assert [row.symbol for row in batch.observations] == ["B"]
+    assert [row.symbol for row in batch.failures] == ["A"]
+    assert "reference" in batch.failures[0].error
+
+
+def test_waiting_to_sample_cannot_validate_a_future_stream_reference():
+    from bstocks_alpha.streaming import LiveBasisState
+
+    state = LiveBasisState()
+    instrument = BStockInstrument("X", "X", "USDT", "TRADING", 1)
+    state.on_book(SimpleNamespace(s="X", b=10, a=12, u=1), received_timestamp_ms=900)
+    state.on_reference(SimpleNamespace(s="X", r=11, t=1001), received_timestamp_ms=1000)
+    assert state.observations([instrument], observed=datetime.fromtimestamp(2, UTC)) == []
+    state.on_reference(SimpleNamespace(s="X", r=11, t=2000), received_timestamp_ms=2000)
+    row, = state.observations([instrument], observed=datetime.fromtimestamp(3, UTC))
+    assert row.reference_receive_age_ms == row.reference_lag_ms == 1000

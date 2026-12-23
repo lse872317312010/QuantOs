@@ -22,13 +22,13 @@ system boundary. No broker permissions or orders are needed for this workflow.
 | Numerical market history | Existing QuantOs Parquet/DuckDB data plane | Reuse; do not put tick streams in an LLM graph |
 | Temporal document/entity relationships | Graphiti | Preferred integration candidate; structured/text episodes, provenance and temporal retrieval; database/LLM operating costs still exist |
 | Stateful research workflow | LangGraph | Preferred integration candidate for checkpoints and human review; no home-grown scheduler or agent event bus |
-| Multi-perspective financial analysis | TradingAgents | Evaluate as an optional analysis provider, not an authority or automatic capital allocator |
+| Multi-perspective analysis | TradingAgents | Historical candidate in proposed ADR-0003; outside the first learning slice |
 | Automated factor/model experiments | RD-Agent + Qlib | Offline, isolated research workers with bounded search budgets; not a drop-in bStocks market simulator |
 | Execution-aware replay | Existing research pipeline; NautilusTrader when required | Never rebuild matching, order lifecycle or a generic backtest engine |
 | Experiment provenance | MLflow | Log data/code/prompt/model versions, tried hypotheses, rejected runs and artifacts; metadata alone does not preserve source bytes |
 | Learning review UI | Existing analyst workspace/journal | Extend its briefs/case detail before creating a second platform |
 
-These are design selections, not installed dependencies in this change. Pin and test a
+See the [upstream matrix](../../UPSTREAMS.md) for adopted libraries and conditional integrations. Pin and test a
 compatible release for each adapter before integration. Verify licenses, data rights,
 provider availability and external processing of documents separately. Do not install
 all candidates at once or maintain a private fork without demonstrated need.
@@ -37,7 +37,7 @@ Official references:
 - Graphiti: https://help.getzep.com/v4/graphiti/getting-started/overview
 - LangGraph: https://docs.langchain.com/oss/python/langgraph/overview
 - Human review: https://docs.langchain.com/oss/python/langgraph/interrupts
-- TradingAgents: https://github.com/TauricResearch/TradingAgents
+- TradingAgents (historical evaluation): https://github.com/TauricResearch/TradingAgents
 - RD-Agent: https://github.com/microsoft/RD-Agent/blob/main/docs/scens/quant_agent_fin.rst
 - Qlib: https://github.com/microsoft/qlib
 - MLflow: https://mlflow.org/docs/latest/ml/tracking
@@ -175,27 +175,32 @@ For the human, each case should answer:
 
 ## Implementation boundaries and next acceptance gates
 
-Implemented in this change:
+The learning contract module implements:
 - EvidenceLink provenance and availability checks, referring to existing Evidence IDs;
 - immutable HypothesisSpec with benchmark, counterarguments and falsification;
 - ForecastRegistration, OutcomeObservation and mature-label scoring eligibility;
 - isolated regression tests for chronology, duplication, immutability and invalid inputs.
 
-Not implemented by this change:
+Outside the learning contract module:
 - authenticated data feeds, a news crawler, Graphiti persistence or LangGraph execution;
 - LLM-generated hypotheses, source verification, real-time workers or a new dashboard;
 - actual probability scoring, automatic backtesting, strategy promotion or order submission.
 
-Next vertical slice, in order:
-1. One authorized document source + existing market data. Preserve source bytes/vintages;
-   register links in the existing data/evidence plane. Manually check extracted facts.
-2. One Graphiti adapter, bounded retrieval, contradiction visibility and as-of contract tests.
-3. One LangGraph workflow: retrieve -> hypothesize -> challenge -> human review -> register;
-   use an existing durable checkpoint and journal, no second store of truth.
-4. One supported mature replay engine + MLflow run linkage. Record full hypotheses, code,
-   data snapshots and cost assumptions. Do not claim historical knowledge is prospective.
-5. Resolve one pre-registered forecast after maturity and render its learning case through
-   the existing analyst workspace. Calibrate only after enough genuinely distinct cases.
+The [system architecture](system-platform.md) maps implemented interfaces and record ownership.
+The [roadmap](../../ROADMAP.md) defines the remaining acceptance gates:
+
+1. Complete P1 with field evidence for connection health and the approved source review. The
+   [FOMC and market-data example](p1-fomc-provenance.md) already documents joint availability.
+2. Demonstrate point-in-time retrieval of source-linked supporting and contrary evidence, including
+   late revisions and rebuilding the projection. Evaluate Graphiti against that requirement.
+3. Extend the existing workspace with human review and a single transactional forecast register.
+   Verify idempotency, conflicting retries, appended revisions and recovery. Evaluate LangGraph only
+   if this workflow exposes a coordination gap.
+4. Freeze the experiment specification and versioned inputs; reuse the existing research pipeline
+   and compare against a simple benchmark. Introduce experiment tracking or another replay engine
+   only for an evidenced gap.
+5. Resolve an actual preregistered forecast after maturity and render the case through the analyst
+   workspace. Assess calibration when enough representative labels are available.
 
 A green unit test proves a contract, not financial efficacy. A complete slice must also
 pass integration/failure tests, access checks and a real end-to-end observation. No daemon

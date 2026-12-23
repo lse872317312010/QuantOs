@@ -97,14 +97,49 @@ class StatementVersion:
     def __post_init__(self) -> None:
         if sha256(self.raw_body).hexdigest() != self.version_id:
             raise SourceAvailabilityError("statement body SHA-256 mismatch")
+        if (self.source_family, self.license_uri, self.attribution) != (
+            SOURCE_FAMILY, LICENSE_URI, ATTRIBUTION,
+        ):
+            raise SourceAvailabilityError("statement source metadata mismatch")
+        published = as_utc(self.published_at)
+        seen = as_utc(self.first_seen_at)
+        recorded = as_utc(self.recorded_at)
+        if recorded < seen:
+            raise SourceAvailabilityError("statement recorded_at precedes first_seen_at")
+        if as_utc(self.available_at) != max(published, seen, recorded):
+            raise SourceAvailabilityError("statement available_at mismatch")
 
-    def paragraph(self, number: int) -> str:
+    def paragraphs(self) -> tuple[str, ...]:
+        """Return all numbered paragraphs using this version's extractor."""
         if self.extraction_version != EXTRACTION_VERSION:
             raise SourceAvailabilityError("unsupported statement extraction version")
-        paragraphs = _paragraphs(self.raw_body)
+        return tuple(_paragraphs(self.raw_body))
+
+    def paragraph(self, number: int) -> str:
+        paragraphs = self.paragraphs()
         if type(number) is not int or not 1 <= number <= len(paragraphs):
             raise SourceAvailabilityError(f"statement paragraph {number} is missing")
         return paragraphs[number - 1]
+
+
+def _checked_chain(rows: list[tuple], *, stop_at: str | None) -> StatementVersion | None:
+    """Validate the ordered prefix through a citation, or the full chain for a new write."""
+    parent = None
+    for number, row in enumerate(rows, start=1):
+        version = StatementVersion(*row)
+        if version.revision != number or version.supersedes_version_id != (
+            parent.version_id if parent else None
+        ):
+            raise SourceAvailabilityError("broken FOMC statement revision chain")
+        if parent and (
+            version.first_seen_at < parent.first_seen_at
+            or version.available_at < parent.available_at
+        ):
+            raise SourceAvailabilityError("FOMC statement revision clocks moved backwards")
+        if version.version_id == stop_at:
+            return version
+        parent = version
+    return parent
 
 
 class FomcArchive:
@@ -152,25 +187,17 @@ class FomcArchive:
             raise TypeError("statement body must be bytes")
         digest = sha256(body).hexdigest()
         with self.catalog.transaction() as con:
-            previous = con.execute(
+            rows = con.execute(
                 """
                 SELECT * FROM quantos_fomc_statements
-                WHERE canonical_uri = ? AND version_id = ?
-                """,
-                [canonical_uri, digest],
-            ).fetchone()
-            if previous is not None:
-                return StatementVersion(*previous)
-
-            head = con.execute(
-                """
-                SELECT version_id, revision, first_seen_at, available_at
-                FROM quantos_fomc_statements WHERE canonical_uri = ?
-                ORDER BY revision DESC LIMIT 1
+                WHERE canonical_uri = ? ORDER BY revision
                 """,
                 [canonical_uri],
-            ).fetchone()
-            if supersedes_version_id != (head[0] if head else None):
+            ).fetchall()
+            head = _checked_chain(rows, stop_at=digest)
+            if head and head.version_id == digest:
+                return head
+            if supersedes_version_id != (head.version_id if head else None):
                 raise ValueError("revision must reference the current statement version")
 
             _paragraphs(body)
@@ -178,10 +205,10 @@ class FomcArchive:
             if first_seen_at > recorded_at:
                 raise ValueError("recorded_at cannot precede first_seen_at")
             available_at = max(published_at, first_seen_at, recorded_at)
-            if head and (first_seen_at < head[2] or available_at < head[3]):
+            if head and (first_seen_at < head.first_seen_at or available_at < head.available_at):
                 raise ValueError("revision clocks cannot move backwards")
             values = (
-                canonical_uri, digest, supersedes_version_id, head[1] + 1 if head else 1,
+                canonical_uri, digest, supersedes_version_id, head.revision + 1 if head else 1,
                 published_at, first_seen_at, recorded_at, available_at, EXTRACTION_VERSION,
                 body, SOURCE_FAMILY, LICENSE_URI, ATTRIBUTION,
             )
@@ -198,16 +225,21 @@ class FomcArchive:
     ) -> StatementVersion:
         """Resolve the latest known version or the exact version cited by evidence."""
         _require_uri(canonical_uri)
+        cutoff = as_utc(cutoff)
+        # Select a candidate if either clock says it is due. StatementVersion
+        # must verify both agree before returning any bytes. Filtering solely on
+        # stored available_at can silently revive a superseded version.
         with self.catalog.connection() as con:
-            row = con.execute(
+            rows = con.execute(
                 """
                 SELECT * FROM quantos_fomc_statements
-                WHERE canonical_uri = ? AND available_at <= ?
-                  AND (? IS NULL OR version_id = ?)
-                ORDER BY revision DESC LIMIT 1
+                WHERE canonical_uri = ?
+                  AND (available_at <= ? OR greatest(published_at, first_seen_at, recorded_at) <= ?)
+                ORDER BY revision
                 """,
-                [canonical_uri, as_utc(cutoff), version_id, version_id],
-            ).fetchone()
-        if row is None:
+                [canonical_uri, cutoff, cutoff],
+            ).fetchall()
+        version = _checked_chain(rows, stop_at=version_id)
+        if version is None or (version_id is not None and version.version_id != version_id):
             raise SourceAvailabilityError("no matching FOMC statement version available at cutoff")
-        return StatementVersion(*row)
+        return version
