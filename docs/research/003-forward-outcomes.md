@@ -37,6 +37,12 @@ For example, a reference received 20 ms before sampling cannot be based on an
 event only 10 ms before sampling. Increasing the permitted age or waiting for
 a later exit leaves that conflict unresolved.
 
+For CSV input, `analyze_file` treats an empty `available_timestamp_ms` field
+as missing whether the writer leaves it bare or quotes it as `""`. The legacy
+fallback still requires a valid stream update ID. Whitespace, `null` and `nan`
+remain invalid receipt values. For in-memory frames, use a null for a missing
+receipt. An explicit empty string there remains invalid.
+
 The analysis excludes late, invalid or conflicting rows from both entries and
 exits and counts them once in `unverified_or_late_observations`. It keeps the
 existing match tolerance. Preserve the source and rerun affected analyses into
