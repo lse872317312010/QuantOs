@@ -288,11 +288,11 @@ async def collect_stream(
             quote_asset=quote_asset,
             symbols=requested,
         )
+        instruments = _select_instruments(instruments, requested)
     except Exception as exc:
         print(f"discovery_failed observed_at_utc={datetime.now(UTC).isoformat()} "
               f"error_type={type(exc).__name__}", flush=True)
         raise
-    instruments = _select_instruments(instruments, requested)
     stream_count = len(instruments) * 2
     if stream_count > MAX_STREAMS_PER_CONNECTION:
         raise ValueError(

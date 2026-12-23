@@ -195,6 +195,35 @@ def test_startup_failure_identifies_stage_without_publishing_quotes(tmp_path, mo
     assert not output.exists()
 
 
+@pytest.mark.parametrize("discovered", [[], [instrument()]], ids=["empty", "partial"])
+def test_requested_symbol_selection_fails_before_websocket_setup(
+    discovered, tmp_path, monkeypatch, capsys,
+):
+    import asyncio
+    from unittest.mock import Mock
+
+    from bstocks_alpha import streaming
+
+    client = Mock()
+    monkeypatch.setattr(streaming, "public_spot_client", Mock())
+    monkeypatch.setattr(streaming, "discover_bstocks", Mock(return_value=discovered))
+    monkeypatch.setattr(streaming, "Spot", client)
+    output = tmp_path / "quotes.csv"
+    requested = {"SPYBUSDT", "MISSINGBUSDT"}
+    with pytest.raises(ValueError, match="MISSINGBUSDT") as exc:
+        asyncio.run(streaming.collect_stream(csv_path=str(output), symbols=requested))
+    client.assert_not_called()
+    assert not output.exists()
+    captured = capsys.readouterr()
+    assert not captured.err
+    assert not any(symbol in captured.out for symbol in requested)
+    assert str(exc.value) not in captured.out
+    start, failure = captured.out.splitlines()
+    assert start.startswith("discovery_started observed_at_utc=")
+    assert failure.startswith("discovery_failed observed_at_utc=")
+    assert failure.endswith(" error_type=ValueError")
+
+
 @pytest.mark.parametrize(("origin", "expected"), [
     ("http://127.0.0.1:7890", {"protocol": "http", "host": "127.0.0.1", "port": 7890}),
     ("https://[::1]", {"protocol": "https", "host": "[::1]", "port": 443}),
