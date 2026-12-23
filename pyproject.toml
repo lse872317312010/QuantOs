@@ -46,6 +46,7 @@ research = [
   "skfolio>=1,<2",
 ]
 dev = [
+  "hatchling>=1.27",
   "backtrader==1.9.78.123",
   "pytest>=8",
   "ruff>=0.6",
