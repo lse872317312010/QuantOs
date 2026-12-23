@@ -472,6 +472,9 @@ def test_actual_clock_frozen_on_first_success(journal, args, at, monkeypatch):
     assert logged.target_end == at + timedelta(hours=1)
     monkeypatch.setattr(reg, "_now", lambda: at + timedelta(days=1))
     assert journal.register(plan, item, review) == logged
+    withdrawn = journal.withdraw(plan.forecast_id, reviewer="fixture", reason="withdraw")
+    assert withdrawn.target_end == logged.target_end < withdrawn.recorded_at
+    assert journal.verify_recovery((logged.digest, withdrawn.digest)) == 2
 
 
 def test_session_target_is_frozen_at_write(journal, demo, args, monkeypatch):
@@ -488,9 +491,16 @@ def test_session_target_is_frozen_at_write(journal, demo, args, monkeypatch):
     at = datetime(2026, 11, 25, 21, tzinfo=UTC)
     monkeypatch.setattr(reg, "_now", lambda: at)
     decision = demo.fixture_review(plan, item, at)
-    assert journal.register(plan, item, decision).target_end == datetime(
-        2026, 11, 27, 18, tzinfo=UTC
-    )
+    entry = journal.register(plan, item, decision)
+    assert entry.target_end == datetime(2026, 11, 27, 18, tzinfo=UTC)
+
+    def no_calendar(*args):
+        pytest.fail("recovery must not resolve an already frozen close again")
+
+    monkeypatch.setattr(SessionCloseHorizon, "target_after", no_calendar)
+    assert journal.entries("demo") == (entry,)
+    assert journal.verify_recovery((entry.digest,)) == 1
+    assert journal.register(plan, item, decision) == entry
 
 
 def test_missing_file_and_mutation_do_not_silently_rewrite(journal, args):
@@ -774,6 +784,7 @@ def test_recovery_rejects_unlinked_withdrawal(
     "orphan", "different-parent", "stale-review", "reversed", "gap",
     "wrong-id", "wrong-version", "unapproved", "future-review", "changed-proposal", "bad-json",
     "same-id-different-content", "legacy-downgrade", "null-predecessor",
+    "shifted-target", "nonfuture-session",
 ])
 def test_recovery_blocks_broken_registration_chain(
     journal, args, demo, tmp_path, monkeypatch, damage,
@@ -791,6 +802,12 @@ def test_recovery_blocks_broken_registration_chain(
         plan, forecast_id="f2", supersedes=parent.forecast_id, supersedes_digest=prior.digest,
         hypothesis=replace(plan.hypothesis, version=2),
     )
+    if damage == "nonfuture-session":
+        rule = SessionCloseHorizon.from_calendar(
+            "XNYS", 1, start=date(2019, 12, 1), end=date(2020, 1, 31),
+        )
+        spec = replace(revision.hypothesis, horizon_seconds=None, session_horizon=rule)
+        revision = replace(revision, hypothesis=spec)
     approval = demo.fixture_review(revision, item, now)
     now += timedelta(seconds=2)
     second = donor.register(revision, item, approval)
@@ -809,6 +826,10 @@ def test_recovery_blocks_broken_registration_chain(
     now += timedelta(seconds=5)
     if damage == "wrong-id":
         event = replace(event, forecast_id="unexpected")
+    elif damage == "shifted-target":
+        event = replace(event, target_end=event.target_end - timedelta(microseconds=1))
+    elif damage == "nonfuture-session":
+        event = replace(event, target_end=event.recorded_at)
     elif damage == "wrong-version":
         event = replace(event, version=3)
     elif damage == "bad-json":
@@ -840,7 +861,17 @@ def test_recovery_blocks_broken_registration_chain(
     recovered = reg.ForecastJournal(journal.path)
     with pytest.raises(ValueError, match="registration chain"):
         recovered.entries("demo")
-    if damage in {"same-id-different-content", "legacy-downgrade", "null-predecessor"}:
+    if damage in {"shifted-target", "nonfuture-session"}:
+        # The original receipt already detects an import with a recomputed row digest.
+        assert event.payload == second.payload and event.digest != second.digest
+        with pytest.raises(ValueError, match="receipt mismatch"):
+            recovered.verify_recovery((first.digest, second.digest))
+        with pytest.raises(ValueError, match="registration chain"):
+            recovered.register(revision, item, approval)
+    if damage in {
+        "same-id-different-content", "legacy-downgrade", "null-predecessor",
+        "shifted-target", "nonfuture-session",
+    }:
         with pytest.raises(ValueError, match="registration chain"):
             recovered.verify_recovery((first.digest, event.digest))
     with pytest.raises(ValueError, match="registration chain"):
@@ -938,6 +969,71 @@ def test_recovery_rejects_other_valid_content_for_the_same_id(
     assert first.forecast_id == foreign.forecast_id and first.recorded_at == foreign.recorded_at
     with pytest.raises(ValueError, match="receipt mismatch"):
         other.verify_recovery((first.digest,))
+
+
+@pytest.mark.parametrize("imported", ["withdrawal", "revision", "unrelated"])
+def test_recovery_rejects_mixed_receipts_with_a_backward_clock(
+    journal, args, demo, tmp_path, monkeypatch, imported,
+):
+    """Each database and receipt is valid alone. No timestamp or digest is edited."""
+    plan, item, _ = args
+    now = datetime(2026, 11, 1, 5, 59, 59, 999999, tzinfo=UTC)
+    monkeypatch.setattr(reg, "_now", lambda: now)
+
+    def register(db, draft):
+        at = now.astimezone(ZoneInfo("America/New_York"))
+        return db.register(draft, item, demo.fixture_review(draft, item, at))
+
+    def withdraw(db):
+        return db.withdraw("f1", reviewer="fixture", reason="withdraw")
+
+    donor = reg.ForecastJournal.create(tmp_path / "donor.sqlite")
+    first = journal.register(*args)
+    assert donor.register(*args) == first
+    revision = replace(
+        plan, forecast_id="f2", supersedes="f1", supersedes_digest=first.digest,
+        hypothesis=replace(plan.hypothesis, version=2),
+    )
+    skipped = register(donor, replace(
+        plan, forecast_id="g1", hypothesis=replace(plan.hypothesis, hypothesis_id="other"),
+    ))
+    if imported == "withdrawal":
+        early = withdraw(donor)
+    elif imported == "revision":
+        early = register(donor, revision)
+    else:
+        early = register(donor, replace(
+            plan, forecast_id="h1", hypothesis=replace(plan.hypothesis, hypothesis_id="third"),
+        ))
+    now += timedelta(microseconds=1)  # New York's repeated hour, later in UTC.
+    late = withdraw(journal) if imported == "revision" else register(journal, revision)
+    assert donor.verify_recovery((first.digest, skipped.digest, early.digest)) == 3
+    assert journal.verify_recovery((first.digest, late.digest)) == 2
+    assert (first.sequence, late.sequence, early.sequence) == (1, 2, 3)
+    assert early.recorded_at + timedelta(microseconds=1) == late.recorded_at
+    with closing(sqlite3.connect(journal.path)) as db:
+        db.execute("ATTACH DATABASE ? AS donor", (str(donor.path),))
+        db.execute(
+            "INSERT INTO main.forecast_events SELECT * FROM donor.forecast_events WHERE sequence=3"
+        )
+        db.commit()
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+
+    restored = reg.ForecastJournal(journal.path)
+    before = restored.path.read_bytes()
+    with pytest.raises(ValueError, match="clock moved backwards"):
+        restored.verify_recovery((first.digest, late.digest, early.digest))
+    if imported == "unrelated":
+        assert restored.entries("demo") == (first, late)
+        assert restored.entries("third") == (early,)
+    else:
+        with pytest.raises(ValueError, match="clock moved backwards"):
+            restored.entries("demo")
+        with pytest.raises(ValueError, match="clock moved backwards"):
+            restored.register(*args)
+        with pytest.raises(ValueError, match="clock moved backwards"):
+            withdraw(restored)
+    assert restored.path.read_bytes() == before
 
 
 def test_recovery_checks_sequence_and_recomputes_payload_digest(journal, args):
