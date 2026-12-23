@@ -12,7 +12,12 @@ from hashlib import sha256
 from pathlib import Path
 
 from quantos.contracts import DecisionCandidate, DecisionState, RiskAssessment
-from quantos.learning import ForecastRegistration, HypothesisSpec, KnowledgeKind
+from quantos.learning import (
+    ForecastRegistration,
+    HypothesisSpec,
+    KnowledgeKind,
+    SessionCloseHorizon,
+)
 from quantos.time import as_utc
 
 
@@ -265,6 +270,25 @@ def _check_withdrawals(
             raise ValueError("withdrawal link mismatch")
 
 
+def _matches_horizon(entry: JournalEntry, hypothesis: dict) -> bool:
+    seconds = hypothesis["horizon_seconds"]
+    rule = hypothesis["session_horizon"]
+    if rule is None:
+        return (
+            type(seconds) is int
+            and seconds > 0
+            and entry.target_end - entry.recorded_at == timedelta(seconds=seconds)
+        )
+    # Validate the saved contract without querying a newer calendar. The
+    # independent receipt binds the exact close resolved at registration.
+    SessionCloseHorizon(**{
+        **rule,
+        "schedule_start": date.fromisoformat(rule["schedule_start"]),
+        "schedule_end": date.fromisoformat(rule["schedule_end"]),
+    })
+    return seconds is None and entry.target_end > entry.recorded_at
+
+
 def _check_revision(entry: JournalEntry, previous: JournalEntry | None) -> None:
     """Recheck the stored proposal, review and predecessor without reissuing a receipt."""
     try:
@@ -296,11 +320,17 @@ def _check_revision(entry: JournalEntry, previous: JournalEntry | None) -> None:
             and review.proposal_sha256 == _digest(_encode(proposal))
             and as_of <= draft_at <= review.reviewed_at <= entry.recorded_at
             and (previous is None or previous.recorded_at <= review.reviewed_at)
+            and _matches_horizon(entry, hypothesis)
         )
-    except (KeyError, TypeError, ValueError) as exc:
+    except (KeyError, OverflowError, TypeError, ValueError) as exc:
         raise ValueError("invalid registration chain payload") from exc
     if not valid:
         raise ValueError("registration chain mismatch")
+
+
+def _check_clock(previous: JournalEntry | None, entry: JournalEntry) -> None:
+    if previous and previous.recorded_at > entry.recorded_at:
+        raise ValueError("registration clock moved backwards")
 
 
 def _check_history(
@@ -312,28 +342,31 @@ def _check_history(
     rows = db.execute(
         """
         SELECT * FROM forecast_events
-        WHERE kind='register' AND hypothesis_id IN (
+        WHERE hypothesis_id IN (
             SELECT ? UNION SELECT hypothesis_id FROM forecast_events WHERE forecast_id=?
         )
         ORDER BY hypothesis_id, sequence
         """,
         (hypothesis_id, forecast_id),
     )
-    previous = None
+    last_event = last_registration = None
     for row in rows:
         entry = _read(row)
-        if previous and entry.hypothesis_id != previous.hypothesis_id:
-            previous = None
-        _check_revision(entry, previous)
-        previous = entry
+        if last_event and entry.hypothesis_id != last_event.hypothesis_id:
+            last_event = last_registration = None
+        # Withdrawals advance the clock but never become revision predecessors.
+        _check_clock(last_event, entry)
+        last_event = entry
+        if entry.kind == "register":
+            _check_revision(entry, last_registration)
+            last_registration = entry
 
 
 def _insert(db: sqlite3.Connection, entry: JournalEntry) -> JournalEntry:
     if entry.sequence is not None:
         raise ValueError("journal sequence is assigned on append")
     latest = db.execute("SELECT * FROM forecast_events ORDER BY sequence DESC LIMIT 1").fetchone()
-    if latest and _read(latest).recorded_at > entry.recorded_at:
-        raise ValueError("registration clock moved backwards")
+    _check_clock(_read(latest) if latest else None, entry)
     # Upgrade older rehearsals atomically with their first new append. Reads and
     # idempotent retries never change the schema. BEGIN IMMEDIATE holds the writer
     # lock, so give the BEFORE trigger an explicit sequence, not an undefined rowid.
@@ -403,6 +436,7 @@ class ForecastJournal:
             if count != len(receipts):
                 raise ValueError("recovery receipt count mismatch")
             hypotheses = set()
+            last_event = None
             rows = db.execute("SELECT * FROM forecast_events ORDER BY sequence")
             for sequence, row in enumerate(rows, start=1):
                 if row[-1] != sequence:
@@ -410,6 +444,8 @@ class ForecastJournal:
                 entry = _read(row)
                 if entry.digest != receipts[sequence - 1]:
                     raise ValueError(f"recovery receipt mismatch at sequence {sequence}")
+                _check_clock(last_event, entry)
+                last_event = entry
                 hypotheses.add(entry.hypothesis_id)
             for hypothesis_id in hypotheses:
                 _check_history(db, hypothesis_id=hypothesis_id)
