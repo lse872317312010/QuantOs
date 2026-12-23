@@ -15,11 +15,10 @@ from zlib import error as DeflateError
 
 import duckdb
 
-from bstocks_alpha.data_plane import BOOK_SOURCE_ID, REFERENCE_SOURCE_ID, register_basis_csv
+from bstocks_alpha.data_plane import paired_basis_queries, register_basis_csv
 from quantos.data import (
     AnalyticalCatalog,
     SnapshotBuilder,
-    SnapshotSourceQuery,
     assess_data_quality,
 )
 from quantos.time import as_utc
@@ -69,28 +68,7 @@ BATCHES = (
 ARCHIVE_LIMIT = 128 * 1024
 MEMBER_LIMIT = 64 * 1024
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
-QUERIES = (
-    SnapshotSourceQuery(
-        BOOK_SOURCE_ID,
-        "ts_event",
-        "instrument_id",
-        ("bid", "ask", "book_update_id", "book_age_ms", "capture_sequence", "ts_available"),
-        "book.",
-    ),
-    SnapshotSourceQuery(
-        REFERENCE_SOURCE_ID,
-        "ts_event",
-        "instrument_id",
-        (
-            "reference_price",
-            "reference_lag_ms",
-            "reference_receive_age_ms",
-            "capture_sequence",
-            "ts_available",
-        ),
-        "ref.",
-    ),
-)
+QUERIES = paired_basis_queries(include_book_update_id=True)
 
 
 class Mismatch(ValueError):

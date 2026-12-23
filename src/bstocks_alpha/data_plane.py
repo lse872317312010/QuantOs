@@ -10,12 +10,36 @@ from tempfile import TemporaryDirectory
 
 import duckdb
 
-from quantos.data import AnalyticalCatalog, DataSource, Instrument
+from quantos.data import AnalyticalCatalog, DataSource, Instrument, SnapshotSourceQuery
 
 from .capture_time import ISO_CAPTURE_PATTERN
 
 BOOK_SOURCE_ID = "binance.bstocks.book"
 REFERENCE_SOURCE_ID = "binance.bstocks.reference"
+
+
+def paired_basis_queries(
+    *, include_book_update_id: bool = False,
+) -> tuple[SnapshotSourceQuery, SnapshotSourceQuery]:
+    """Project the two sides of a registered CSV, retaining each row's identity.
+
+    REST captures can lack a book update ID. Require it only for captures that
+    recorded one, since a SnapshotSourceQuery treats every named field as required.
+    """
+    prices = ("bid", "ask", "book_update_id") if include_book_update_id else ("bid", "ask")
+    return (
+        SnapshotSourceQuery(
+            BOOK_SOURCE_ID, "ts_event", "instrument_id",
+            (*prices, "book_age_ms", "capture_sequence", "ts_available"),
+            prefix="book.",
+        ),
+        SnapshotSourceQuery(
+            REFERENCE_SOURCE_ID, "ts_event", "instrument_id",
+            ("reference_price", "reference_lag_ms", "reference_receive_age_ms",
+             "capture_sequence", "ts_available"),
+            prefix="ref.",
+        ),
+    )
 
 
 def _sha256(path: Path) -> str:
