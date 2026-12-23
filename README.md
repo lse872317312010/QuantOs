@@ -222,6 +222,8 @@ Architecture:
 
 ### P1 本地核验
 
+在保管原件的机器运行 `python tools/review_p1.py --originals data/p1-fomc`。查看[分项报告、补充材料和人工抽查表](docs/architecture/p1-acceptance.md)。历史原件缺失时仍可分别核对已有正文与现场包。
+
 - [按 11 月 30 日的共同截止点核对声明原件和配对行情](docs/research/014-p1-pair-replay.md)
 - [从已保存的引用找回声明原段](docs/architecture/p1-fomc-citations.md)
 - [用 12 月实测包核对静止报价、接收时钟和连接记录](docs/research/015-p1-stream-replay.md)
