@@ -300,3 +300,58 @@ def test_revision_clocks_may_tie_but_not_reverse_even_if_each_row_is_consistent(
     with pytest.raises(SourceAvailabilityError, match="clocks moved backwards"):
         repo.as_of(URI, clock.current)
     assert repo.record(URI, BODY, published_at=PUBLISHED, first_seen_at=SEEN) == first
+
+
+def test_later_publication_cannot_hide_a_rollback_on_append(archive):
+    repo, clock = archive
+    first = repo.record(URI, BODY, published_at=PUBLISHED, first_seen_at=SEEN)
+    release = first.recorded_at + timedelta(hours=1)
+    seen = SEEN + timedelta(seconds=10)
+    clock.current = first.recorded_at - timedelta(microseconds=1)
+    with pytest.raises(ValueError, match="revision clocks"):
+        repo.record(
+            URI, REVISION, published_at=release, first_seen_at=seen,
+            supersedes_version_id=first.version_id,
+        )
+    assert repo.as_of(URI, release) == first
+
+    # A retry after the clock catches up may share its predecessor's write instant.
+    clock.current = first.recorded_at
+    second = repo.record(
+        URI, REVISION, published_at=release, first_seen_at=seen,
+        supersedes_version_id=first.version_id,
+    )
+    assert second.revision == 2 and second.recorded_at == first.recorded_at
+    assert repo.as_of(URI, release - timedelta(microseconds=1)) == first
+    assert repo.as_of(URI, release) == second
+
+
+def test_reopened_revision_with_an_earlier_write_blocks_only_the_damaged_chain(archive):
+    repo, clock = archive
+    first = repo.record(URI, BODY, published_at=PUBLISHED, first_seen_at=SEEN)
+    release = first.recorded_at + timedelta(hours=1)
+    clock.current += timedelta(minutes=1)
+    second = repo.record(
+        URI, REVISION, published_at=release, first_seen_at=SEEN + timedelta(seconds=10),
+        supersedes_version_id=first.version_id,
+    )
+    # The row itself still satisfies first_seen <= recorded <= published == available.
+    with repo.catalog.connection() as con:
+        con.execute(
+            "UPDATE quantos_fomc_statements SET recorded_at = ? WHERE revision = 2",
+            [first.recorded_at - timedelta(microseconds=1)],
+        )
+    reopened = source.FomcArchive(AnalyticalCatalog(repo.raw_storage_path))
+    assert reopened.as_of(URI, release - timedelta(microseconds=1)) == first
+    assert reopened.as_of(URI, release, version_id=first.version_id) == first
+    provider = FomcStatementEvidenceProvider(reopened, URI, 1)
+    engine = EvidenceEngine((provider,), required_providers=(provider.name,))
+    batch = engine.collect(instrument="TEST", as_of=release, context={})
+    assert not batch.evidence and len(batch.failures) == 1 and batch.failures[0].required
+    with pytest.raises(SourceAvailabilityError, match="clocks moved backwards"):
+        reopened.as_of(URI, release, version_id=second.version_id)
+    with pytest.raises(SourceAvailabilityError, match="clocks moved backwards"):
+        reopened.record(
+            URI, b"<p>Third.</p>", published_at=release, first_seen_at=clock.current,
+            supersedes_version_id=second.version_id,
+        )

@@ -133,6 +133,7 @@ def _checked_chain(rows: list[tuple], *, stop_at: str | None) -> StatementVersio
             raise SourceAvailabilityError("broken FOMC statement revision chain")
         if parent and (
             version.first_seen_at < parent.first_seen_at
+            or version.recorded_at < parent.recorded_at
             or version.available_at < parent.available_at
         ):
             raise SourceAvailabilityError("FOMC statement revision clocks moved backwards")
@@ -205,7 +206,12 @@ class FomcArchive:
             if first_seen_at > recorded_at:
                 raise ValueError("recorded_at cannot precede first_seen_at")
             available_at = max(published_at, first_seen_at, recorded_at)
-            if head and (first_seen_at < head.first_seen_at or available_at < head.available_at):
+            # A future release can mask a local clock rollback in available_at.
+            if head and (
+                first_seen_at < head.first_seen_at
+                or recorded_at < head.recorded_at
+                or available_at < head.available_at
+            ):
                 raise ValueError("revision clocks cannot move backwards")
             values = (
                 canonical_uri, digest, supersedes_version_id, head.revision + 1 if head else 1,
