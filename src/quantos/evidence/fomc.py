@@ -12,6 +12,7 @@ from quantos.contracts import Evidence, EvidenceDomain
 from quantos.data.catalog import SourceAvailabilityError
 from quantos.data.fomc import SOURCE_FAMILY, FomcArchive, StatementVersion
 from quantos.learning import EvidenceLink, EvidenceRole, KnowledgeKind
+from quantos.time import as_utc
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,3 +98,68 @@ def resolve_fomc_link(archive: FomcArchive, link: EvidenceLink, *, as_of: dateti
         if candidate == expected:
             return provider._observation(version, summary, candidate)
     raise SourceAvailabilityError("FOMC citation does not match the archived observation")
+
+
+@dataclass(frozen=True, slots=True)
+class FomcCitation:
+    paragraph: int
+    link: EvidenceLink
+
+
+@dataclass(frozen=True, slots=True)
+class FomcRelease:
+    """The release observation is valid at publication, not at a later market event."""
+
+    version_id: str
+    revision: int
+    supersedes_version_id: str | None
+    extraction_version: str
+    valid_at: datetime
+    available_at: datetime
+    superseded_at: datetime | None
+    citations: tuple[FomcCitation, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class FomcTimeline:
+    """One statement event and only the revisions known at the requested instant."""
+
+    entity = "Federal Open Market Committee"
+    source_family = SOURCE_FAMILY
+
+    event_uri: str
+    as_of: datetime
+    active: FomcRelease
+    history: tuple[FomcRelease, ...]
+
+
+def fomc_timeline(archive: FomcArchive, uri: str, as_of: datetime) -> FomcTimeline:
+    """Project neutral references from a single archive snapshot without copying text.
+
+    The current-knowledge interval is [available_at, superseded_at). Revisions
+    admitted together retain their order, with only the last one current.
+    """
+    cutoff = as_utc(as_of)
+    versions = archive.history_as_of(uri, cutoff, max_versions=8, max_body_bytes=8192)
+    releases = []
+    for i, version in enumerate(versions):
+        paragraphs = version.paragraphs()
+        if len(paragraphs) > 16:
+            raise SourceAvailabilityError("FOMC release exceeds paragraph limit")
+        citations = tuple(
+            FomcCitation(n, FomcStatementEvidenceProvider(archive, uri, n)._link(version))
+            for n in range(1, len(paragraphs) + 1)
+        )
+        releases.append(
+            FomcRelease(
+                version_id=version.version_id,
+                revision=version.revision,
+                supersedes_version_id=version.supersedes_version_id,
+                extraction_version=version.extraction_version,
+                valid_at=version.published_at,
+                available_at=version.available_at,
+                superseded_at=versions[i + 1].available_at if i + 1 < len(versions) else None,
+                citations=citations,
+            )
+        )
+    return FomcTimeline(uri, cutoff, releases[-1], tuple(releases[:-1]))
