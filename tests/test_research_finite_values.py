@@ -166,3 +166,9 @@ def test_disabling_freshness_filter_keeps_old_receipts_but_rejects_clock_conflic
     ]
     signals = prepare_signals(pl.DataFrame(rows), max_event_age_ms=None)
     assert signals["observed_timestamp_ms"].to_list() == [T0]
+
+
+def test_no_negative_book_receipt_even_if_freshness_filter_is_disabled():
+    rows = [observation(0, book_age_ms=T0), observation(1, book_age_ms=T0 + 2)]
+    signals = prepare_signals(pl.DataFrame(rows), max_event_age_ms=None)
+    assert signals["observed_timestamp_ms"].to_list() == [T0]

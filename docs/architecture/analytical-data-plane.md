@@ -58,6 +58,10 @@ failure, and stream sampling skips the inconsistent pair. On CSV import, both
 Parquet rows retain their capture sequence with null availability. A later sample
 or publication time cannot repair the original receipt. Earlier valid observations
 keep aging. A consistent pair published late still appears at its actual availability.
+The original decimal text of the derived reference lag must represent a whole
+nonnegative millisecond value equal to the sample time minus reference event time.
+A malformed or missing lag value becomes null in Parquet. A mismatched lag or
+book receipt before the Unix epoch also prevents publication of both rows.
 Preserve older catalogs and rebuild from the original CSV in a fresh directory.
 
 ### Replaying existing captures

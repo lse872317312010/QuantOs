@@ -32,6 +32,7 @@ update ID fallback. If the reference event column exists, each row needs a
 valid timestamp and the recorded lag must equal sample time minus event time.
 For every row, including older inputs without an event column, require
 `reference_receive_age_ms <= reference_lag_ms <= observed_timestamp_ms`.
+The book receipt must also be at or after the Unix epoch.
 For example, a reference received 20 ms before sampling cannot be based on an
 event only 10 ms before sampling. Increasing the permitted age or waiting for
 a later exit leaves that conflict unresolved.

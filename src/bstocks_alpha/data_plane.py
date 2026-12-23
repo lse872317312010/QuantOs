@@ -55,6 +55,7 @@ def register_basis_csv(
     Epoch clocks and receipt ages must be nonnegative whole milliseconds
     in decimal notation (an all-zero fractional part is allowed). Invalid
     values abort both exports and leave any previously registered pair in place.
+    A missing, malformed or contradictory derived lag hides that pair on both feeds.
     """
     # DuckDB expands globs even when a file with the literal name exists.
     source = Path(csv_path).absolute()
@@ -79,6 +80,7 @@ def register_basis_csv(
             "book_update_id": "VARCHAR",
             "observed_timestamp_ms": "VARCHAR",
             "reference_timestamp_ms": "VARCHAR",
+            "reference_lag_ms": "VARCHAR",
             "book_age_ms": "VARCHAR",
             "reference_receive_age_ms": "VARCHAR",
         }
@@ -91,12 +93,11 @@ def register_basis_csv(
             """
         con.execute(
             """
+            CREATE TEMP MACRO parsed_ms(raw_ms) AS
+                CASE WHEN regexp_full_match(trim(raw_ms), '[+]?[0-9]+([.]0+)?')
+                     THEN TRY_CAST(trim(raw_ms) AS BIGINT) END;
             CREATE TEMP MACRO whole_ms(raw_ms, field_name) AS
-                COALESCE(
-                    CASE WHEN regexp_full_match(trim(raw_ms), '[+]?[0-9]+([.]0+)?')
-                         THEN TRY_CAST(trim(raw_ms) AS BIGINT) END,
-                    error('invalid whole milliseconds in ' || field_name)
-                )
+                COALESCE(parsed_ms(raw_ms), error('invalid whole milliseconds in ' || field_name))
             """
         )
         capture_time = "ts_observed_ms"
@@ -124,6 +125,7 @@ def register_basis_csv(
                             AS observed_timestamp_ms,
                         whole_ms(reference_timestamp_ms, 'reference_timestamp_ms')
                             AS reference_timestamp_ms,
+                        parsed_ms(reference_lag_ms) AS reference_lag_ms,
                         whole_ms(book_age_ms, 'book_age_ms') AS book_age_ms,
                         whole_ms(reference_receive_age_ms, 'reference_receive_age_ms')
                             AS reference_receive_age_ms
@@ -141,14 +143,17 @@ def register_basis_csv(
             SELECT
                 *,
                 symbol || '.BINANCE' AS instrument_id,
-                make_timestamptz((observed_timestamp_ms - book_age_ms) * 1000) AS ts_book,
+                CASE WHEN book_age_ms <= observed_timestamp_ms
+                     THEN make_timestamptz((observed_timestamp_ms - book_age_ms) * 1000)
+                END AS ts_book,
                 CASE
                     WHEN known_ms IS NOT NULL
                          AND date_trunc('milliseconds', ts_capture) = ts_observed_ms
                          -- Both sides depend on the same completed pair. Retain an
                          -- impossible reference receipt for audit without publishing it.
-                         AND reference_timestamp_ms
-                             <= observed_timestamp_ms - reference_receive_age_ms
+                         AND book_age_ms <= observed_timestamp_ms
+                         AND reference_lag_ms = observed_timestamp_ms - reference_timestamp_ms
+                         AND reference_receive_age_ms <= reference_lag_ms
                     THEN greatest(make_timestamptz(known_ms * 1000), ts_capture)
                 END AS ts_available,
                 make_timestamptz(reference_timestamp_ms * 1000) AS ts_reference

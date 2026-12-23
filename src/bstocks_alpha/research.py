@@ -206,7 +206,7 @@ def _verified_samples(frame: pl.DataFrame) -> pl.DataFrame:
     # for legacy captures that provide only the lag relative to sampling.
     valid = (
         known & (observed > 0)
-        & clocks["book_age_ms"].is_not_null()
+        & (clocks["book_age_ms"] <= observed)
         & (clocks["reference_receive_age_ms"] <= lag)
         & (lag <= observed)
     )
