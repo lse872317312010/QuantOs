@@ -6,6 +6,7 @@ from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 from platform import python_version
+from stat import S_ISREG
 from time import perf_counter_ns, process_time_ns
 
 import duckdb
@@ -42,7 +43,14 @@ def _originals(folder: Path, *, check_page: bool) -> dict:
     }
 
 
+def _require_file(path: Path) -> None:
+    # A FIFO or device could stall all subsequent checks or return an endless stream.
+    if not S_ISREG(path.stat().st_mode):
+        raise ValueError("expected a regular file")
+
+
 def _body(path: Path) -> dict:
+    _require_file(path)
     result = verify_p1_fomc.verify(path.read_bytes())
     return {
         "status": "verified",
@@ -53,6 +61,7 @@ def _body(path: Path) -> dict:
 
 
 def _stream(path: Path) -> dict:
+    _require_file(path)
     result = verify_p1_stream.verify(path)
     callbacks = result["callbacks"]
     return {
@@ -85,6 +94,7 @@ def _check(path, check, **options):
 
 
 def _streams(paths) -> dict:
+    paths = tuple(paths)
     if not paths:
         return {"status": "not_provided", "inputs": []}
     inputs = []
@@ -92,7 +102,7 @@ def _streams(paths) -> dict:
     health = Counter()
     for path in paths:
         # Check every manifest before deduplicating by the pinned capture/log identity.
-        item = _check(path, _stream)
+        item = _check(path, _stream) if path is not None else {"status": "missing"}
         if item["status"] == "verified":
             batch = item["batch"]
             if batch in seen:
@@ -107,7 +117,7 @@ def _streams(paths) -> dict:
         "status": "failed" if failed else "verified",
         "inputs": inputs,
         "verified_batches": len(seen),
-        "duplicates": len(inputs) - len(seen) - failed,
+        "duplicates": sum(i["status"] == "duplicate" for i in inputs),
         "failed": failed,
         "totals": totals if seen else None,
         "observed_health": dict(health) if seen else None,

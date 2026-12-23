@@ -10,6 +10,7 @@ from hashlib import sha256
 from io import StringIO
 from pathlib import Path
 from platform import python_version
+from stat import S_ISREG
 from tempfile import TemporaryDirectory
 from time import perf_counter_ns, process_time_ns
 
@@ -308,6 +309,23 @@ class MissingOriginals(ValueError):
         super().__init__("missing originals: " + ", ".join(names))
 
 
+def _archive_identity(database: Path) -> tuple[int, ...]:
+    # DuckDB's recovery log is named after the database path. A second name can
+    # expose the old database image without the WAL beside the writer's name.
+    info = database.lstat()
+    if not S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("use the original regular statement database without file links")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _wal_present(wal: Path) -> bool:
+    try:
+        wal.lstat()  # A dangling link is also a directory entry requiring investigation.
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def verify(folder: Path, *, check_page: bool = False) -> dict:
     """Use only the trusted, closed original archive and the exact pinned CSV."""
     database = folder / "statements.duckdb"
@@ -326,16 +344,11 @@ def verify(folder: Path, *, check_page: bool = False) -> dict:
         root = Path(tmp)
         copy = root / "statements.duckdb"
         wal = database.with_suffix(".duckdb.wal")
-        before = database.stat()
-        if wal.exists():
+        before = _archive_identity(database)
+        if _wal_present(wal):
             raise ValueError("close and checkpoint the statement archive first")
         shutil.copyfile(database, copy)
-        after = database.stat()
-        if (
-            wal.exists()
-            or before.st_mtime_ns != after.st_mtime_ns
-            or before.st_size != after.st_size
-        ):
+        if _wal_present(wal) or _archive_identity(database) != before:
             raise ValueError("statement archive changed during copy")
         statement = _statement(FomcArchive(AnalyticalCatalog(copy)), page)
         capture = root / "capture.csv"

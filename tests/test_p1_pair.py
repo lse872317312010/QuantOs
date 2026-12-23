@@ -503,3 +503,45 @@ def test_correct_prices_cannot_certify_a_mismatched_snapshot(
     code, report = probe.measured_replay(tmp_path)
     assert code == 2 and report["result"] is None
     assert report["error"] == {"type": "ValueError"}
+
+
+def test_directory_alias_preserves_wal_checks_and_dangling_wal_blocks(tmp_path, pair, probe):
+    folder = tmp_path / "originals"
+    folder.mkdir()
+    database, _ = (path.rename(folder / path.name) for path in pair)
+    alias = tmp_path / "directory-alias"
+    try:
+        alias.symlink_to(folder, target_is_directory=True)
+    except (NotImplementedError, PermissionError):
+        pytest.skip("directory symlink creation unavailable")
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows requires permission to create symlinks")
+        raise
+    assert probe.verify(alias)["as_of"] == probe.CUTOFF.isoformat()
+    wal = database.with_suffix(".duckdb.wal")
+    wal.symlink_to(tmp_path / "unavailable-wal")
+    with pytest.raises(ValueError, match="checkpoint"):
+        probe.verify(alias)
+    assert wal.is_symlink()
+
+
+def test_replaced_archive_with_identical_size_and_mtime_is_not_verified(
+    probe, tmp_path, pair, monkeypatch,
+):
+    import os
+
+    database, _ = pair
+    alternate = tmp_path / "replacement.duckdb"
+    alternate.write_bytes(database.read_bytes())
+    original = database.stat()
+    os.utime(alternate, ns=(original.st_atime_ns, original.st_mtime_ns))
+    copy = probe.shutil.copyfile
+
+    def replace_during_copy(src, dst):
+        copy(src, dst)
+        os.replace(alternate, database)
+
+    monkeypatch.setattr(probe.shutil, "copyfile", replace_during_copy)
+    with pytest.raises(ValueError, match="changed during copy"):
+        probe.verify(tmp_path)

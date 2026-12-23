@@ -187,3 +187,72 @@ def test_usage_errors_never_echo_paths(tool, capsys, args):
         tool.main(args)
     output = capsys.readouterr()
     assert err.value.code == 2 and not output.out and "private" not in output.err
+
+
+@pytest.mark.usefixtures("pair")
+def test_empty_iterators_and_missing_stream_items_are_not_verified(tool, tmp_path):
+    empty = tool.review(originals=tmp_path, streams=iter(()))
+    assert empty["exit_code"] == 0
+    assert empty["streams"] == {"status": "not_provided", "inputs": []}
+
+    missing = tool.review(originals=tmp_path, streams=[None])
+    assert missing["exit_code"] == 1
+    assert missing["originals"]["status"] == "verified"
+    sessions = missing["streams"]
+    assert sessions["status"] == "failed" and sessions["failed"] == 1
+    assert sessions["inputs"] == [{"status": "missing"}]
+    assert sessions["verified_batches"] == sessions["duplicates"] == 0
+
+
+@pytest.mark.usefixtures("pair")
+@pytest.mark.parametrize("link", ["symlink", "hardlink"])
+def test_file_alias_cannot_hide_committed_changes_in_another_directory(
+    tool, tmp_path, capsys, link
+):
+    database, csv = tmp_path / "statements.duckdb", tmp_path / "live_snapshot.csv"
+    alias = tmp_path / "private-alias"
+    alias.mkdir()
+    (alias / csv.name).write_bytes(csv.read_bytes())
+    linked = alias / database.name
+    try:
+        if link == "symlink":
+            linked.symlink_to(database)
+        else:
+            linked.hardlink_to(database)
+    except (NotImplementedError, PermissionError):
+        pytest.skip("file link creation unavailable")
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows requires permission to create symlinks")
+        raise
+
+    # The database image still looks correct, but DuckDB has committed a clock
+    # change to a WAL which is invisible beside the alternative file name.
+    with tool.duckdb.connect(str(database)) as con:
+        con.execute("UPDATE quantos_fomc_statements SET first_seen_at = published_at")
+        wal = database.with_suffix(".duckdb.wal")
+        assert wal.stat().st_size and not linked.with_suffix(".duckdb.wal").exists()
+        before = database.read_bytes(), wal.read_bytes()
+        report = run(tool, capsys, 1, "--originals", alias)
+        assert report["originals"]["status"] == "failed"
+        assert (database.read_bytes(), wal.read_bytes()) == before
+
+
+def test_non_regular_inputs_cannot_stall_later_checks(tool, tmp_path, monkeypatch):
+    import os
+
+    special = tmp_path / "special"
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(special)
+    else:
+        special.mkdir()
+
+    def unexpected(*_):
+        pytest.fail("special file must not be opened or parsed")
+
+    monkeypatch.setattr(Path, "read_bytes", unexpected)
+    monkeypatch.setattr(tool.verify_p1_stream, "verify", unexpected)
+    report = tool.review(body=special, streams=[special, tmp_path / "absent.zip"])
+    assert report["exit_code"] == 1
+    assert report["body"]["status"] == "failed"
+    assert [i["status"] for i in report["streams"]["inputs"]] == ["failed", "missing"]
