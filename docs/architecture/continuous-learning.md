@@ -191,17 +191,20 @@ The owner accepted [P1](p1-acceptance.md) on 2026-12-23. The
 [FOMC and market-data example](p1-fomc-provenance.md) documents joint availability at the
 agreed cutoff. The acceptance record lists the outstanding checks separately.
 
-[The roadmap](../../ROADMAP.md) puts P2 next. The following steps cover P2 through P5.
+The owner accepted [P2](p2-acceptance.md) on 2026-12-23 UTC. The offline review covered
+five known FOMC statements, cited evidence for competing policy choices, synthetic revisions
+and projection rebuilds. The review did not authorize a persistent Graphiti or Relate
+deployment. The original evaluation scores are unchanged.
 
-1. Demonstrate point-in-time retrieval of source-linked supporting and contrary evidence, including
-   late revisions and rebuilding the projection. Evaluate Graphiti against that requirement.
-2. Extend the existing workspace with human review and a single transactional forecast register.
+[The roadmap](../../ROADMAP.md) puts P3 next. The following steps cover P3 through P5.
+
+1. Extend the existing workspace with human review and a single transactional forecast register.
    Verify idempotency, conflicting retries, appended revisions and recovery. Evaluate LangGraph only
    if this workflow exposes a coordination gap.
-3. Freeze the experiment specification and versioned inputs; reuse the existing research pipeline
+2. Freeze the experiment specification and versioned inputs. Reuse the existing research pipeline
    and compare against a simple benchmark. Introduce experiment tracking or another replay engine
    only for an evidenced gap.
-4. Resolve an actual preregistered forecast after maturity and render the case through the analyst
+3. Resolve an actual preregistered forecast after maturity and render the case through the analyst
    workspace. Assess calibration when enough representative labels are available.
 
 A green unit test proves a contract, not financial efficacy. A complete slice must also
