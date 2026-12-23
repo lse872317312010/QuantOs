@@ -99,6 +99,40 @@ def _parse(text: str) -> RollCall | None:
     return RollCall(supporters, tuple(groups), absent)
 
 
+_PREFERENCES = {
+    f"no change to {_TARGET}": ("maintain", 0),
+    f"maintain {_TARGET}": ("maintain", 0),
+    **{
+        f"{action} {_TARGET} by {amount} percentage point": (action, sign * bps)
+        for action, sign in (("raise", 1), ("lower", -1))
+        for amount, bps in (("1/4", 25), ("1/2", 50))
+    },
+}
+
+
+def cited_preference(group: VoteGroup, text: str) -> dict:
+    """Summarize a complete group from its resolved, normalized vote paragraph.
+
+    Changes are signed relative to the pre-meeting rate. An unrecognized
+    amount stays unknown. A missing or mismatched citation fails the check.
+    """
+    roll = _parse(text)
+    if roll is None or group not in roll.groups or any(type(i) is not int for i in group.span):
+        raise ValueError("preference does not belong to the cited vote paragraph")
+    start, end = group.span
+    names, _, choice = text[start:end].partition(", who preferred ")
+    if names != " and ".join(group.voters) or choice.removeprefix("to ") != group.preference:
+        raise ValueError("preference does not match the cited span")
+    key = group.preference.removesuffix(" at this meeting")
+    direction, bps = _PREFERENCES.get(key, (None, None))
+    return {
+        "direction": direction,
+        "change_bps": bps,
+        "voters": len(group.voters),
+        "span": [start, end],
+    }
+
+
 def parse_groups(text: str) -> tuple[VoteGroup, ...]:
     """Preserve the original two-clause experiment, including its abstentions."""
     roll = _parse(text)
