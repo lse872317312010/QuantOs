@@ -109,10 +109,14 @@ class StatementVersion:
         if as_utc(self.available_at) != max(published, seen, recorded):
             raise SourceAvailabilityError("statement available_at mismatch")
 
-    def paragraph(self, number: int) -> str:
+    def paragraphs(self) -> tuple[str, ...]:
+        """Return all numbered paragraphs using this version's extractor."""
         if self.extraction_version != EXTRACTION_VERSION:
             raise SourceAvailabilityError("unsupported statement extraction version")
-        paragraphs = _paragraphs(self.raw_body)
+        return tuple(_paragraphs(self.raw_body))
+
+    def paragraph(self, number: int) -> str:
+        paragraphs = self.paragraphs()
         if type(number) is not int or not 1 <= number <= len(paragraphs):
             raise SourceAvailabilityError(f"statement paragraph {number} is missing")
         return paragraphs[number - 1]
