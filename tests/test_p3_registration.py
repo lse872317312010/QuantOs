@@ -5,7 +5,7 @@ import multiprocessing
 import os
 import sqlite3
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -42,8 +42,10 @@ def test_workspace_rehearsal_and_original_kept(demo):
     assert [len(f["digests"]) for f in report["frames"]] == [1, 1, 1, 1, 1, 2, 3]
     first, second, cancelled = report["entries"]
     assert first["payload"]["proposal"]["probability"] == 0.55
+    assert first["payload"]["proposal"]["supersedes_digest"] is None
     assert second["payload"]["proposal"]["probability"] == 0.65
     assert second["payload"]["proposal"]["supersedes"] == first["id"]
+    assert second["payload"]["proposal"]["supersedes_digest"] == first["digest"]
     assert cancelled["payload"]["original"] == second["digest"]
 
 
@@ -150,11 +152,95 @@ def test_predecessor_and_revision_must_match(journal, args, demo, version, paren
         plan,
         forecast_id="other-forecast",
         supersedes=parent,
+        supersedes_digest=first.digest if parent else None,
         hypothesis=replace(plan.hypothesis, version=version),
     )
     with pytest.raises(ValueError, match="version conflict"):
         journal.register(new, item, demo.fixture_review(new, item, first.recorded_at))
     assert journal.entries("demo") == (first,)
+
+
+def test_new_revision_requires_the_reviewed_registration_digest(journal, args, demo, monkeypatch):
+    monkeypatch.setattr(reg, "_now", lambda: demo.AT)
+    plan, item, review = args
+    first = journal.register(*args)
+    revision = replace(
+        plan, forecast_id="f2", supersedes="f1", hypothesis=replace(plan.hypothesis, version=2),
+    )
+    with pytest.raises(ValueError, match="predecessor digest"):
+        revision.fingerprint(item)
+    # A caller can supply a receipt directly without using fingerprint().
+    digest = reg._digest(reg._encode(revision._proposal(item)))
+    with pytest.raises(ValueError, match="predecessor digest"):
+        journal.register(revision, item, replace(review, proposal_sha256=digest))
+    assert journal.entries("demo") == (first,)
+
+
+def test_revision_review_cannot_move_between_same_id_histories(
+    journal, args, demo, tmp_path, monkeypatch,
+):
+    monkeypatch.setattr(reg, "_now", lambda: demo.AT)
+    plan, item, _ = args
+    first = journal.register(*args)
+    other = reg.ForecastJournal.create(tmp_path / "other.sqlite")
+    changed = replace(plan, probability=0.65)
+    foreign = other.register(changed, item, demo.fixture_review(changed, item, demo.AT))
+    assert foreign.forecast_id == first.forecast_id and foreign.digest != first.digest
+    revision = replace(
+        plan, forecast_id="f2", supersedes=foreign.forecast_id, supersedes_digest=foreign.digest,
+        probability=0.75, hypothesis=replace(plan.hypothesis, version=2),
+    )
+    approval = demo.fixture_review(revision, item, demo.AT)
+    foreign_revision = other.register(revision, item, approval)
+    with pytest.raises(ValueError, match="predecessor digest"):
+        journal.register(revision, item, approval)
+    rebound = replace(revision, supersedes_digest=first.digest)
+    with pytest.raises(ValueError, match="approved review"):
+        journal.register(rebound, item, approval)
+    assert journal.entries("demo") == (first,)
+    reviewed = demo.fixture_review(rebound, item, demo.AT)
+    second = journal.register(rebound, item, reviewed)
+    assert second.digest != foreign_revision.digest
+    assert journal.register(rebound, item, reviewed) == second
+    assert journal.entries("demo") == (first, second)
+
+
+def test_legacy_approval_only_retries_the_original_event(journal, args, demo, monkeypatch):
+    monkeypatch.setattr(reg, "_now", lambda: demo.AT)
+    plan, item, review = args
+    revision = replace(
+        plan, forecast_id="f2", supersedes="f1", hypothesis=replace(plan.hypothesis, version=2),
+    )
+    originals = []
+    for request in (plan, revision):
+        # Simulate a pre-upgrade registration with no digest field in its reviewed proposal.
+        proposal = request._proposal(item)
+        del proposal["supersedes_digest"]
+        old_review = replace(review, proposal_sha256=reg._digest(reg._encode(proposal)))
+        with pytest.raises(ValueError, match="legacy review"):
+            journal.register(request, item, old_review)
+        assert journal.entries("demo") == tuple(originals)
+        event = reg.JournalEntry(
+            request.forecast_id, "register", "demo", request.hypothesis.version, demo.AT,
+            demo.AT + timedelta(hours=1),
+            reg._encode({"proposal": proposal, "review": asdict(old_review)}),
+        )
+        with reg._open(journal.path) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            reg._insert(db, event)
+        assert journal.register(request, item, old_review) == event
+        with pytest.raises(ValueError, match="approved review"):
+            journal.register(replace(request, probability=0.65), item, old_review)
+        originals.append(event)
+    previous = originals[-1]
+    next_plan = replace(
+        plan, forecast_id="f3", supersedes=previous.forecast_id, supersedes_digest=previous.digest,
+        hypothesis=replace(plan.hypothesis, version=3),
+    )
+    third = journal.register(next_plan, item, demo.fixture_review(next_plan, item, demo.AT))
+    assert journal.register(revision, item, old_review) == previous
+    assert journal.entries("demo") == (*originals, third)
+    assert journal.verify_recovery(tuple(e.digest for e in (*originals, third))) == 3
 
 
 @pytest.mark.parametrize(
@@ -292,6 +378,7 @@ def test_registration_rejects_old_revision_review_and_backward_clock(
         plan,
         forecast_id="next",
         supersedes=plan.forecast_id,
+        supersedes_digest=original.digest,
         hypothesis=replace(plan.hypothesis, version=2),
     )
     with pytest.raises(ValueError, match="stale review"):
@@ -318,6 +405,7 @@ def test_sqlite_backup_restores_only_committed_chain(journal, args, demo, monkey
         plan,
         forecast_id="backup-next",
         supersedes=first.forecast_id,
+        supersedes_digest=first.digest,
         hypothesis=replace(plan.hypothesis, version=2),
     )
     revised_at = demo.AT + timedelta(seconds=1)
@@ -504,6 +592,7 @@ def test_recovery_rejects_unlinked_withdrawal(
     if damage != "orphan":
         next_plan = replace(
             plan, forecast_id="f2", supersedes=plan.forecast_id,
+            supersedes_digest=original.digest,
             hypothesis=replace(plan.hypothesis, version=2),
         )
         with pytest.raises(ValueError, match="withdrawal link"):
@@ -525,6 +614,7 @@ def test_recovery_rejects_unlinked_withdrawal(
 @pytest.mark.parametrize("damage", [
     "orphan", "different-parent", "stale-review", "reversed", "gap",
     "wrong-id", "wrong-version", "unapproved", "future-review", "changed-proposal", "bad-json",
+    "same-id-different-content", "legacy-downgrade", "null-predecessor",
 ])
 def test_recovery_blocks_broken_registration_chain(
     journal, args, demo, tmp_path, monkeypatch, damage,
@@ -535,16 +625,19 @@ def test_recovery_blocks_broken_registration_chain(
     monkeypatch.setattr(reg, "_now", lambda: now)
     donor = reg.ForecastJournal.create(tmp_path / "donor.sqlite")
     parent = replace(plan, forecast_id="other") if damage == "different-parent" else plan
-    donor.register(parent, item, demo.fixture_review(parent, item, now))
+    if damage == "same-id-different-content":
+        parent = replace(plan, probability=0.65)
+    prior = donor.register(parent, item, demo.fixture_review(parent, item, now))
     revision = replace(
-        plan, forecast_id="f2", supersedes=parent.forecast_id,
+        plan, forecast_id="f2", supersedes=parent.forecast_id, supersedes_digest=prior.digest,
         hypothesis=replace(plan.hypothesis, version=2),
     )
     approval = demo.fixture_review(revision, item, now)
     now += timedelta(seconds=2)
     second = donor.register(revision, item, approval)
     third = replace(
-        plan, forecast_id="f3", supersedes="f2", hypothesis=replace(plan.hypothesis, version=3),
+        plan, forecast_id="f3", supersedes="f2", supersedes_digest=second.digest,
+        hypothesis=replace(plan.hypothesis, version=3),
     )
     if damage == "gap":
         event = donor.register(third, item, demo.fixture_review(third, item, now))
@@ -553,7 +646,7 @@ def test_recovery_blocks_broken_registration_chain(
 
     now = demo.AT + timedelta(seconds=int(damage == "stale-review"))
     if damage != "orphan":
-        journal.register(*args)
+        first = journal.register(*args)
     now += timedelta(seconds=5)
     if damage == "wrong-id":
         event = replace(event, forecast_id="unexpected")
@@ -561,6 +654,18 @@ def test_recovery_blocks_broken_registration_chain(
         event = replace(event, version=3)
     elif damage == "bad-json":
         event = replace(event, payload="{")
+    elif damage in {"legacy-downgrade", "null-predecessor", "different-parent", "stale-review"}:
+        payload = json.loads(event.payload)
+        proposal = payload["proposal"]
+        if damage == "legacy-downgrade":
+            del proposal["supersedes_digest"]
+        elif damage == "null-predecessor":
+            proposal["supersedes_digest"] = None
+        else:
+            # Isolate the ID or review time violation even when the digest matches.
+            proposal["supersedes_digest"] = first.digest
+        payload["review"]["proposal_sha256"] = reg._digest(reg._encode(proposal))
+        event = replace(event, payload=reg._encode(payload))
     elif damage in {"unapproved", "future-review", "changed-proposal"}:
         payload = json.loads(event.payload)
         if damage == "unapproved":
@@ -586,12 +691,16 @@ def test_recovery_blocks_broken_registration_chain(
     recovered = reg.ForecastJournal(journal.path)
     with pytest.raises(ValueError, match="registration chain"):
         recovered.entries("demo")
+    if damage in {"same-id-different-content", "legacy-downgrade", "null-predecessor"}:
+        with pytest.raises(ValueError, match="registration chain"):
+            recovered.verify_recovery((first.digest, event.digest))
     with pytest.raises(ValueError, match="registration chain"):
         recovered.register(plan, item, review)
     with pytest.raises(ValueError, match="registration chain"):
         recovered.withdraw(event.forecast_id, reviewer="fixture", reason="cancel")
     next_plan = replace(
         plan, forecast_id="next", supersedes=event.forecast_id,
+        supersedes_digest=event.digest,
         hypothesis=replace(plan.hypothesis, version=event.version + 1),
     )
     with pytest.raises(ValueError, match="registration chain"):
@@ -620,7 +729,8 @@ def test_interleaved_revisions_with_equal_clocks_survive_backup(
         plan, forecast_id="g1", hypothesis=replace(plan.hypothesis, hypothesis_id="other"),
     ))
     second = register(replace(
-        plan, forecast_id="f2", supersedes="f1", hypothesis=replace(plan.hypothesis, version=2),
+        plan, forecast_id="f2", supersedes="f1", supersedes_digest=first.digest,
+        hypothesis=replace(plan.hypothesis, version=2),
     ))
     cancelled = journal.withdraw("f1", reviewer="fixture", reason="withdraw old version")
     restored = reg.ForecastJournal(tmp_path / "restored.sqlite")
