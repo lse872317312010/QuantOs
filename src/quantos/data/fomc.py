@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -78,6 +79,15 @@ def _require_uri(uri: str) -> None:
         raise ValueError("expected a canonical Federal Reserve FOMC statement URI")
 
 
+def _archive_clock(value: datetime) -> datetime:
+    """DuckDB TIMESTAMPTZ truncates finer clocks, which can expose a release early."""
+    instant = as_utc(value)
+    stored = datetime.combine(instant.date(), instant.timetz())
+    if instant != stored:
+        raise ValueError("statement timestamps must be exactly representable in microseconds")
+    return stored
+
+
 @dataclass(frozen=True, slots=True)
 class StatementVersion:
     canonical_uri: str
@@ -122,8 +132,8 @@ class StatementVersion:
         return paragraphs[number - 1]
 
 
-def _checked_chain(rows: list[tuple], *, stop_at: str | None) -> StatementVersion | None:
-    """Validate the ordered prefix through a citation, or the full chain for a new write."""
+def _verified_versions(rows: Iterable[tuple]) -> Iterator[StatementVersion]:
+    """Validate each revision and its link to the previously visible one."""
     parent = None
     for number, row in enumerate(rows, start=1):
         version = StatementVersion(*row)
@@ -137,10 +147,27 @@ def _checked_chain(rows: list[tuple], *, stop_at: str | None) -> StatementVersio
             or version.available_at < parent.available_at
         ):
             raise SourceAvailabilityError("FOMC statement revision clocks moved backwards")
-        if version.version_id == stop_at:
-            return version
+        yield version
         parent = version
-    return parent
+
+
+def _checked_chain(rows: list[tuple], *, stop_at: str | None) -> StatementVersion | None:
+    """An exact citation only needs its prefix. Appends require the entire chain."""
+    head = None
+    for head in _verified_versions(rows):
+        if head.version_id == stop_at:
+            break
+    return head
+
+
+# Include a row if either clock says it is due. StatementVersion checks both.
+# Filtering solely on stored available_at can revive a superseded version.
+_VISIBLE_REVISIONS = """
+    FROM quantos_fomc_statements
+    WHERE canonical_uri = ?
+      AND (available_at <= ? OR greatest(published_at, first_seen_at, recorded_at) <= ?)
+    ORDER BY revision
+"""
 
 
 class FomcArchive:
@@ -183,7 +210,7 @@ class FomcArchive:
     ) -> StatementVersion:
         """Store exact, operator-verified body bytes and timestamp this local write."""
         _require_uri(canonical_uri)
-        published_at, first_seen_at = as_utc(published_at), as_utc(first_seen_at)
+        published_at, first_seen_at = _archive_clock(published_at), _archive_clock(first_seen_at)
         if not isinstance(body, bytes):
             raise TypeError("statement body must be bytes")
         digest = sha256(body).hexdigest()
@@ -232,20 +259,37 @@ class FomcArchive:
         """Resolve the latest known version or the exact version cited by evidence."""
         _require_uri(canonical_uri)
         cutoff = as_utc(cutoff)
-        # Select a candidate if either clock says it is due. StatementVersion
-        # must verify both agree before returning any bytes. Filtering solely on
-        # stored available_at can silently revive a superseded version.
         with self.catalog.connection() as con:
             rows = con.execute(
-                """
-                SELECT * FROM quantos_fomc_statements
-                WHERE canonical_uri = ?
-                  AND (available_at <= ? OR greatest(published_at, first_seen_at, recorded_at) <= ?)
-                ORDER BY revision
-                """,
+                "SELECT * " + _VISIBLE_REVISIONS,
                 [canonical_uri, cutoff, cutoff],
             ).fetchall()
         version = _checked_chain(rows, stop_at=version_id)
         if version is None or (version_id is not None and version.version_id != version_id):
             raise SourceAvailabilityError("no matching FOMC statement version available at cutoff")
         return version
+
+    def history_as_of(
+        self, canonical_uri: str, cutoff: datetime, *, max_versions: int, max_body_bytes: int,
+    ) -> tuple[StatementVersion, ...]:
+        """Read one complete, bounded snapshot. Never reveal a pending successor."""
+        _require_uri(canonical_uri)
+        cutoff = as_utc(cutoff)
+        if any(type(n) is not int or n <= 0 for n in (max_versions, max_body_bytes)):
+            raise ValueError("history limits must be positive integers")
+        # A single statement gives one DuckDB snapshot. Count one extra row to detect
+        # truncation, and do not materialize an over-budget body in Python.
+        with self.catalog.connection() as con:
+            rows = con.execute(
+                """
+                SELECT octet_length(raw_body), * REPLACE (
+                    CASE WHEN octet_length(raw_body) <= ? THEN raw_body END AS raw_body
+                )
+                """ + _VISIBLE_REVISIONS + " LIMIT ?",
+                [max_body_bytes, canonical_uri, cutoff, cutoff, max_versions + 1],
+            ).fetchall()
+        if not rows:
+            raise SourceAvailabilityError("no matching FOMC statement version available at cutoff")
+        if len(rows) > max_versions or any(row[0] > max_body_bytes for row in rows):
+            raise SourceAvailabilityError("FOMC history exceeds revision or body limit")
+        return tuple(_verified_versions(row[1:] for row in rows))
