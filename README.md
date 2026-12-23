@@ -228,6 +228,10 @@ Architecture:
 - [从已保存的引用找回声明原段](docs/architecture/p1-fomc-citations.md)
 - [用 12 月实测包核对静止报价、接收时钟和连接记录](docs/research/015-p1-stream-replay.md)
 
+### P2 离线复验
+
+用已保存的 P1 声明正文[核对决定、反对意见和原文引用](docs/research/016-fomc-cited-roll-call.md#离线复验决定与反对意见)。该样例使用本次读入时刻，P2 尚未验收。
+
 Architecture decisions:
 
 - `docs/decisions/0001-upstream-first.md`
