@@ -46,6 +46,14 @@ to `forward_outcomes`. This historical analysis uses millisecond sample keys.
 Use the [catalog](../architecture/analytical-data-plane.md) for exact receipt
 queries including the ISO timestamp.
 
+When `observed_at_utc` is present, the analysis compares that instant in UTC
+with `observed_timestamp_ms` after truncating to milliseconds. It retains the
+original text. The collector's ISO timestamp needs a `Z` or `±HH:MM` offset.
+Invalid dates, leap seconds, nonzero digits beyond microseconds and conflicting
+sample times exclude the row even with a valid stream ID. Additional trailing
+zeros are lossless. Missing or blank ISO values leave the existing availability
+checks in force. Rerun from the original CSV to recheck prior signal and exit files.
+
 ## Forward matching
 
 For a signal at timestamp t and horizon H, the analysis finds the first same-symbol observation

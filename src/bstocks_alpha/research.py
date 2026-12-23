@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 import exchange_calendars as xcals
 import polars as pl
 
+from .capture_time import ISO_CAPTURE_PATTERN
 from .promotion import research_promotion_gate
 from .robustness import threshold_stability_report
 from .uncertainty import daily_net_summary, date_cluster_bootstrap
@@ -179,6 +180,14 @@ def _whole_ms(name: str) -> pl.Expr:
     )
 
 
+def _capture_matches(observed: pl.Expr) -> pl.Expr:
+    """Check the optional ISO clock without changing the millisecond research key."""
+    text = pl.col("observed_at_utc").cast(pl.String).str.strip_chars(" ")
+    exact = text.str.contains(f"^{ISO_CAPTURE_PATTERN}$")
+    instant = text.str.to_datetime("%+", time_unit="us", time_zone="UTC", strict=False)
+    return (text.fill_null("") == "") | (exact & (instant.dt.epoch("ms") == observed))
+
+
 def _verified_samples(frame: pl.DataFrame) -> pl.DataFrame:
     """Keep only pairs known at sampling, before choosing entries or exits."""
     _require_columns(frame)
@@ -212,6 +221,8 @@ def _verified_samples(frame: pl.DataFrame) -> pl.DataFrame:
     )
     if "reference_timestamp_ms" in clocks:
         valid &= (observed - clocks["reference_timestamp_ms"]) == lag
+    if "observed_at_utc" in frame.columns:
+        valid &= _capture_matches(observed)
     return frame.lazy().filter(valid).with_columns(**clocks).collect()
 
 
@@ -454,9 +465,8 @@ def analyze_file(
         raise FileNotFoundError(source)
 
     # CSV inference can erase tiny fractions before the availability check.
-    raw = pl.read_csv(
-        source, schema_overrides=dict.fromkeys((*PAIR_CLOCKS, "book_update_id"), pl.String),
-    )
+    text_columns = (*PAIR_CLOCKS, "book_update_id", "observed_at_utc")
+    raw = pl.read_csv(source, schema_overrides=dict.fromkeys(text_columns, pl.String))
     input_count = raw.height
     verified = _verified_samples(raw)
     unverified_count = input_count - verified.height

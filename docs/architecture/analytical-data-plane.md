@@ -76,12 +76,17 @@ Preserve older catalogs and rebuild from the original CSV in a fresh directory.
    unavailable for historical decisions. Re-exporting such rows cannot recover their clock.
    The catalog takes the later of the established availability and `observed_at_utc` at
    its original precision. The latter must include a UTC offset and agree with
-   `observed_timestamp_ms` after truncation to milliseconds. A missing ISO timestamp uses
-   the millisecond sample time. A malformed or inconsistent ISO timestamp leaves both
-   records unavailable. DuckDB stores these timestamps to microsecond precision. A nonzero
-   digit beyond six fractional places would move the capture earlier on conversion, so
-   both rows remain archived with null availability. Extra zeros are lossless. Reimport
-   affected CSVs into a fresh catalog before replay. Existing Parquet files are unchanged.
+   `observed_timestamp_ms` after truncation to milliseconds. If the field is absent,
+   empty or contains only ASCII spaces, a verified pair uses the millisecond sample time.
+   The importer trims surrounding ASCII spaces and requires `YYYY-MM-DD`, one `T` or space,
+   `HH:MM:SS` with optional fractional seconds, then `Z` or `±HH:MM`. Hours range from 00
+   to 23 and minutes and seconds from 00 to 59. The same limits apply to offsets.
+   Invalid dates, times such as `24:00:00`, offsets such as `+00:60` and mismatched
+   clocks leave both records unavailable. DuckDB stores timestamps to microsecond
+   precision. A nonzero digit beyond six fractional places would move the capture
+   earlier on conversion, so both rows remain archived with null availability. Extra
+   zeros are lossless. Reimport affected CSVs into a fresh catalog before replay.
+   Existing Parquet files are unchanged.
 3. Continue an old stream CSV when its update IDs preserve the timing contract. Start a fresh
    CSV for REST or streams with missing IDs so the explicit availability column can be saved.
    For a mixed archive, keep new captures in a versioned file. The offline research command

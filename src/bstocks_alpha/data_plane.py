@@ -12,6 +12,8 @@ import duckdb
 
 from quantos.data import AnalyticalCatalog, DataSource, Instrument
 
+from .capture_time import ISO_CAPTURE_PATTERN
+
 BOOK_SOURCE_ID = "binance.bstocks.book"
 REFERENCE_SOURCE_ID = "binance.bstocks.reference"
 
@@ -103,14 +105,11 @@ def register_basis_csv(
         capture_time = "ts_observed_ms"
         if "observed_at_utc" in columns:
             csv_types["observed_at_utc"] = "VARCHAR"
-            # Keep the original text so a missing timezone cannot be supplied by DuckDB.
-            capture_time = """
+            capture_time = f"""
                 CASE
-                    WHEN NULLIF(trim(observed_at_utc), '') IS NULL THEN ts_observed_ms
-                    -- TIMESTAMPTZ truncates beyond microseconds. Never backdate a capture.
-                    WHEN regexp_matches(observed_at_utc, '[.][0-9]{6}0*[1-9]') THEN NULL
-                    WHEN regexp_matches(trim(observed_at_utc), '(Z|[+-][0-9]{2}:[0-9]{2})$')
-                    THEN TRY_CAST(observed_at_utc AS TIMESTAMPTZ)
+                    WHEN NULLIF(trim(observed_at_utc, ' '), '') IS NULL THEN ts_observed_ms
+                    WHEN regexp_full_match(trim(observed_at_utc, ' '), '{ISO_CAPTURE_PATTERN}')
+                    THEN TRY_CAST(trim(observed_at_utc, ' ') AS TIMESTAMPTZ)
                 END
             """
         con.execute(
