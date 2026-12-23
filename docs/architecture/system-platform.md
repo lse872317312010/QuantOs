@@ -4,7 +4,7 @@ QuantOs 帮助人回答两个问题：**在某个时刻，我根据什么作了�
 
 ## 从来源到人工复盘
 
-实线表示主线已经实现的接口或可组合的数据路径，虚线表示仍待集成和验收的学习流程。图中的行情与声明可以分别读取；使用同一截止时刻联读时，调用方仍须明确标的与上下文。
+实线表示主线已经实现的接口或可组合的数据路径，虚线表示仍待集成的学习流程。工作台与登记库已经通过合成演练。真实审核和事前登记仍待验证。行情与声明可以分别读取，使用同一截止时刻联读时，调用方须明确标的与上下文。
 
 ```mermaid
 flowchart TD
@@ -16,10 +16,10 @@ flowchart TD
     evidence --> risk
     evidence --> review["审阅快照与人工简报"]
     risk --> review
-    archive -.-> retrieval["按时点检索支持与反证"]
-    evidence -.-> retrieval
-    retrieval -.-> forecast["人工审阅假设与事前登记"]
-    review -.-> forecast
+    archive --> retrieval["按时点检索支持与反证"]
+    retrieval --> card["单标的假设卡"]
+    review --> card
+    card --> forecast["独立审核回执与 SQLite 事前登记"]
     forecast -.-> outcome["到期标签与案例复盘"]
     outcome -.-> retrieval
 ```
@@ -32,7 +32,8 @@ flowchart TD
 | 获准正文 → 证据 | FOMC 正文片段按原始字节和版本存入 DuckDB；提供方按截止时刻取版本和段落，并保留来源家族、段号与提取器版本。声明段落以背景观察进入研究。 | [原文归档](../../src/quantos/data/fomc.py)负责内容与版本；[FOMC 证据适配器](../../src/quantos/evidence/fomc.py)负责引用。 |
 | 行情与研究 → 证据 | 行情快照可生成盘口与参考价证据；带可用时间的历史研究结果可生成策略证据。同一标的可以同时出现支持、反对和背景材料。 | [bStocks 证据提供方](../../src/bstocks_alpha/evidence.py)实现通用[提供方接口](../../src/quantos/interfaces.py)。新增市场沿用这个方向接入。 |
 | 证据与风险 → 人工审阅 | 调用方把标的、UTC 截止时刻和逐标的上下文交给 `AnalystReviewEngine.review`。它收集证据、执行独立风险检查、生成决策快照，可追加 JSONL 日志。返回的 `ReviewSession` 含失败详情，可渲染为 Markdown。 | [审阅编排](../../src/quantos/workspace/engine.py)、[风险检查](../../src/quantos/risk/engine.py)、[决策合成](../../src/quantos/decision/engine.py)和[简报渲染](../../src/quantos/workspace/render.py)各自负责一段。 |
-| 人工假设 → 到期资格 | `HypothesisSpec` 冻结机制、基准、反证和引用；`ForecastRegistration` 校验概率与期限；`scoring_status` 核对 `OutcomeObservation` 所属预测、窗口和可用时间。 | [学习协议](../../src/quantos/learning.py)已有对象和校验。事务登记、真实结果关联及案例审阅按 P3–P5 验收。 |
+| 假设 → 事前登记 | `HypothesisSpec` 冻结机制、基准、反证和引用。工作台核对候选、时点和引用。完整提案还需有效期和独立审核回执。 | [工作台](p3-workspace.md)调用唯一的 [ForecastJournal](../../src/quantos/decision/registration.py)。审核身份及来源时效仍由调用方核实。 |
+| 登记 → 到期资格 | `scoring_status` 核对 `OutcomeObservation` 所属预测、窗口和可用时间。 | [学习协议](../../src/quantos/learning.py)已有资格校验。真实标签关联、评分与复盘待验证。 |
 
 ### 一条记录由谁保存
 
@@ -41,7 +42,7 @@ flowchart TD
 | 当时读到哪段文字？ | 规范来源 URI、获准正文原始字节、版本哈希、段落定位与可用时刻。 | 摘要和未来的时序图谱都要能回到该版本；修订追加版本，转载保留共同来源。 |
 | 当时看见哪一档行情？ | 原始采样文件、对应的盘口与参考价 Parquet、来源登记及 UTC `as_of`。复现包应固定两份文件的哈希和当次目录映射。 | 再导入会更新同一来源 ID 当前指向的文件。`as_of` 在选定文件内过滤行，仅保存截止时刻无法找回上次使用的数据版本。 |
 | 当时系统向人展示了什么？ | [DecisionJournal](../../src/quantos/decision/journal.py)追加保存 `DecisionSnapshot`，包括证据、风险和候选。会话另含提供方失败详情。 | Markdown 从完整会话生成；只读快照日志可复查候选和风险。启发式优先级用于安排审阅；预测概率单独登记。 |
-| 当时承诺了什么，到期结果是什么？ | **P3 设计**：一个事务登记入口，以 `forecast_id` 标识预测并固定假设版本、输入版本、基准、目标事件与 UTC 期限。**P5 设计**：以预测 ID、同一窗口和标签版本关联真实结果。 | 同一请求重试返回原登记；同一 ID 的不同内容报冲突。更正或撤回追加关联记录。案例与概率评分从登记和成熟标签生成，保留失败和缺失。 |
+| 当时承诺了什么，到期结果是什么？ | P3 在事先指定的本地 SQLite 库以 `forecast_id` 标识预测，固定假设、输入、基准、事件与 UTC 期限。P5 计划以预测 ID、同一窗口和标签版本关联真实结果。 | 原请求重试返回原登记，同一 ID 的不同内容报冲突。更正或撤回追加关联记录。恢复还需要独立保存的完整回执序列。 |
 
 ## 用一个真实截止点检验设计
 
@@ -75,4 +76,4 @@ flowchart TD
 | P4–P5 验证与案例 | 冻结一个历史实验与简单基准，再按事前协议完成首个真实前向案例。 | 独立的探索、样本外、前向记录；成熟标签、缺失覆盖、预测原件及人工复盘。 |
 | P6 受控扩展 | 根据上述闭环的瓶颈选择下一项来源、工作台或隔离研究任务。 | 真实运行成本、停止与恢复记录、人工负担，以及扩展的具体收益。 |
 
-P0、[P1](p1-acceptance.md) 和 [P2](p2-acceptance.md) 已由所有者验收。P2 离线复核中，DuckDB 保留原始版本，图投影可重建。按[路线图](../../ROADMAP.md)，下一门槛为 P3 事前登记。该设计中的研究、事前登记和人工审阅均无需资金账户。
+P0、[P1](p1-acceptance.md) 和 [P2](p2-acceptance.md) 已由所有者验收。P2 离线复核中，DuckDB 保留原始版本，图投影可重建。按[路线图](../../ROADMAP.md)，[P3 复核](p3-review.md)还缺真实人工审核及事前登记。研究、事前登记和人工审阅均无需资金账户。
