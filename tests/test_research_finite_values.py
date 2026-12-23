@@ -126,6 +126,20 @@ def test_invalid_explicit_clock_never_falls_back_to_stream_id(tmp_path, field):
     assert not target.exists()
 
 
+def test_only_an_exact_empty_csv_receipt_can_be_recovered_with_a_stream_id(tmp_path):
+    source, target = tmp_path / "capture.csv", tmp_path / "run"
+    samples = pl.DataFrame([
+        observation(i, book_update_id=42, available_timestamp_ms=text)
+        for i, text in enumerate(("", " ", "\t", "null", "nan", "N/A", f"{T0}.0000000001"))
+    ])
+    # An explicit empty string in memory is still invalid.
+    assert prepare_signals(samples).is_empty()
+    samples.write_csv(source, quote_style="always")
+    analyze_file(source, target, horizons_s=(1,))
+    signals = pl.read_parquet(target / "signals.parquet")
+    assert signals["observed_timestamp_ms"].to_list() == [T0]
+
+
 @pytest.mark.parametrize("include_event", [False, True], ids=["legacy-lag", "event"])
 def test_reference_must_be_valid_at_receipt_before_entry_or_exit(
     tmp_path, include_event,

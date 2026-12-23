@@ -467,6 +467,9 @@ def analyze_file(
     # CSV inference can erase tiny fractions before the availability check.
     text_columns = (*PAIR_CLOCKS, "book_update_id", "observed_at_utc")
     raw = pl.read_csv(source, schema_overrides=dict.fromkeys(text_columns, pl.String))
+    if "available_timestamp_ms" in raw.columns:
+        # CSV writers can quote a missing receipt as "". Preserve every nonempty token.
+        raw = raw.with_columns(pl.col("available_timestamp_ms").replace("", None))
     input_count = raw.height
     verified = _verified_samples(raw)
     unverified_count = input_count - verified.height

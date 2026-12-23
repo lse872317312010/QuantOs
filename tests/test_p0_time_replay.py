@@ -195,3 +195,40 @@ def test_legacy_pair_needs_integer_update_id_in_catalog_and_research(
         assert signals.filter(pl.col("symbol") == "EXPLICIT")["book_update_id"].item() is None
     config = json.loads((target / "analysis_config.json").read_text())
     assert config["unverified_or_late_observations"] == len(cases) - len(expected)
+
+
+@pytest.mark.parametrize("quoting", [csv.QUOTE_MINIMAL, csv.QUOTE_ALL], ids=["plain", "quoted"])
+def test_empty_csv_receipt_keeps_the_same_legacy_signal_and_exit(tmp_path, quoting):
+    with CAPTURES.open() as stream:
+        base = next(row for row in csv.DictReader(stream) if row["book_update_id"] == "1")
+    start = int(base["observed_timestamp_ms"])
+    source = tmp_path / "pairs.csv"
+    with source.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(base), quoting=quoting)
+        writer.writeheader()
+        for delay, update, receipt in [
+            (0, None, start), (1000, 2**63 - 1, None), (1020, 2**63, None),
+            (1040, None, None), (1060, 7, start + 1061), (1100, 0, None),
+        ]:
+            writer.writerow(dict(
+                base, observed_timestamp_ms=start + delay, reference_timestamp_ms=start + delay,
+                book_update_id=update, available_timestamp_ms=receipt,
+            ))
+
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    register_basis_csv(catalog, source, output_dir=tmp_path / "parquet")
+    for key in (BOOK_SOURCE_ID, REFERENCE_SOURCE_ID):
+        row, = catalog.query_as_of(
+            key, as_of=START + timedelta(seconds=1), timestamp_column="ts_event"
+        )
+        assert row["capture_sequence"] == 2
+
+    output = tmp_path / "analysis"
+    analyze_file(source, output, horizons_s=(1,), max_match_lag_ms=100)
+    signals = pl.read_parquet(output / "signals.parquet")
+    assert signals["book_update_id"].to_list() == [None, 2**63 - 1, 0]
+    assert signals["available_timestamp_ms"].to_list() == [start, None, None]
+    outcomes = pl.read_parquet(output / "forward_outcomes.parquet")
+    assert outcomes[MATCHED_EXIT_MS].to_list() == [start + 1000, None, None]
+    config = json.loads((output / "analysis_config.json").read_text())
+    assert config["unverified_or_late_observations"] == 3
