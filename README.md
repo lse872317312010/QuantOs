@@ -27,10 +27,10 @@ Automatic order submission and autonomous capital allocation are not the product
 
 | 路径 | 当前能力 | 下一项验收 |
 | --- | --- | --- |
-| 人工审阅 | 行情时点快照与资料引用进入证据收集，独立风险检查参与决策合成，输出审阅快照和 Markdown 简报。 | 按 P2 核验时点检索，回查支持材料和反证的原文。 |
+| 人工审阅 | 行情时点快照与资料引用进入证据收集，独立风险检查参与决策合成，输出审阅快照和 Markdown 简报。 | [复核 P2 时点与反证](docs/architecture/p2-acceptance.md)，回查原文位置。 |
 | 投资学习 | 假设、预测和结果类型已实现，可校验依据是否在登记时可用、结果是否成熟。 | 按 P2–P5 接通反证检索、事务登记、独立验证和真实到期复盘。 |
 
-P0 和 [P1](docs/architecture/p1-acceptance.md) 已由所有者验收。P2 为下一门槛。运行和验收状态见 [ROADMAP.md](ROADMAP.md)。
+P0 和 [P1](docs/architecture/p1-acceptance.md) 已由所有者验收。[P2 工程复核](docs/architecture/p2-acceptance.md)已完成，待所有者验收。运行和验收状态见 [ROADMAP.md](ROADMAP.md)。
 
 ## Core packages
 
@@ -230,7 +230,13 @@ Architecture:
 
 ### P2 离线复验
 
-用已保存的 P1 声明正文[核对决定、反对意见和原文引用](docs/research/016-fomc-cited-roll-call.md#离线复验决定与反对意见)。该样例使用本次读入时刻，P2 尚未验收。
+用另行保存的 [P1 声明片段](docs/research/016-fomc-cited-roll-call.md#离线复验决定与反对意见)和四份已知声明的原始评测包，核对可用时刻、集体决定、反对方案及原评测失败。按[清单](docs/research/019-fomc-offline-review.md)核实输入摘要。两种输入均不会写入仓库。
+
+```bash
+PYTHONPATH=src python tools/review_p2.py --body /path/to/p1-fomc-body.txt --cohort /path/to/p2-fomc-2025-h2.zip
+```
+
+成功退出说明固定材料复核完成。使用本次读入时钟。各份材料曾参与开发，原评测漏检仍保留。可另在隔离环境[重建 Graphiti 投影](docs/research/009-graphiti-asof.md#同一份归档与直接检索逐项对照)。
 
 Architecture decisions:
 
