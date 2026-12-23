@@ -4,11 +4,13 @@ from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from quantos.contracts import (
     DecisionSnapshot,
+    DecisionStance,
     DecisionState,
     Evidence,
     EvidenceDomain,
@@ -164,6 +166,160 @@ def test_failed_risk_check_blocks_while_retaining_other_assessments(tmp_path):
     assert "feed offline" in render_markdown(session)
     assert any("exposure" in item for item in journal.entries()[0]["alerts"])
     assert "data stale" in session.snapshot.candidates[1].risk.blockers
+
+
+def test_duplicate_instrument_cannot_replace_first_veto_with_a_second_read(tmp_path):
+    class ChangingRisk(TestRiskProvider):
+        calls = 0
+
+        def assess(self, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                return RiskAssessment(1.0, blockers=("veto",))
+            return RiskAssessment(0.0)
+
+    risk = ChangingRisk()
+    journal = DecisionJournal(tmp_path / "review.jsonl")
+    engine = AnalystReviewEngine(
+        evidence_engine=EvidenceEngine((SignalProvider(),)),
+        risk_engine=RiskEngine((risk,)),
+        synthesizer=RuleBasedDecisionSynthesizer(), journal=journal,
+    )
+    with pytest.raises(ValueError, match="duplicate"):
+        engine.review(instruments=("X", "X"), as_of=NOW, context_by_instrument={})
+    assert risk.calls == 0
+    assert not journal.entries()
+
+
+@pytest.mark.parametrize("reason", ["veto", "required", "failure", "unconfigured"])
+def test_synthesizer_cannot_discard_independent_blockers(tmp_path, reason):
+    class Required:
+        name = "required"
+
+        def collect_evidence(self, **kwargs):
+            return ()
+
+    class BrokenRisk(TestRiskProvider):
+        def assess(self, **kwargs):
+            raise RuntimeError("unavailable")
+
+    class Optimistic(RuleBasedDecisionSynthesizer):
+        def synthesize(self, **kwargs):
+            risks = kwargs["risk_by_instrument"]
+            assert risks["X"].blockers
+            risks["X"] = RiskAssessment(0.0)
+            snapshot = super().synthesize(**kwargs)
+            assert snapshot.candidates[0].state is DecisionState.CANDIDATE
+            return snapshot
+
+    journal = DecisionJournal(tmp_path / "review.jsonl")
+    providers = {"failure": (BrokenRisk(),), "unconfigured": ()}
+    engine = AnalystReviewEngine(
+        evidence_engine=EvidenceEngine(
+            (SignalProvider(), Required()),
+            required_providers=("required",) if reason == "required" else (),
+        ),
+        risk_engine=RiskEngine(providers.get(reason, (TestRiskProvider(),))),
+        synthesizer=Optimistic(), journal=journal,
+    )
+    context = {"blocker": "veto"} if reason == "veto" else {}
+    with pytest.raises(ValueError, match="synthesizer"):
+        engine.review(instruments=("X",), as_of=NOW, context_by_instrument={"X": context})
+    assert not journal.entries()
+
+
+def test_reranked_results_keep_reviewed_inputs_when_plugins_reuse_buffers(tmp_path):
+    class ReusingSignal(SignalProvider):
+        def __init__(self):
+            self.metadata = {}
+
+        def collect_evidence(self, **kwargs):
+            self.metadata["instrument"] = kwargs["instrument"]
+            (item,) = super().collect_evidence(**kwargs)
+            return (replace(item, metadata=self.metadata),)
+
+    class Rerank(RuleBasedDecisionSynthesizer):
+        def synthesize(self, **kwargs):
+            self.saved = super().synthesize(**kwargs)
+            return replace(self.saved, candidates=tuple(
+                replace(item, thesis="independent explanation")
+                for item in reversed(self.saved.candidates)
+            ))
+
+    journal = DecisionJournal(tmp_path / "review.jsonl")
+    synthesizer = Rerank()
+    engine = AnalystReviewEngine(
+        evidence_engine=EvidenceEngine((ReusingSignal(),)),
+        risk_engine=RiskEngine((TestRiskProvider(),)),
+        synthesizer=synthesizer, journal=journal,
+    )
+    session = engine.review(
+        instruments=("X", "Y"), as_of=NOW, context_by_instrument={"Y": {"score": 0.0}},
+    )
+    cached = synthesizer.saved.candidates[0]
+    cached.evidence[0].metadata.clear()
+    cached.risk.dimensions["late"] = 1.0
+    y, x = session.snapshot.candidates
+    assert y.instrument == "Y" and y.state is DecisionState.INVESTIGATE
+    assert x.instrument == "X" and x.state is DecisionState.CANDIDATE
+    assert not x.risk.dimensions
+    for item, row in zip((y, x), journal.entries()[0]["candidates"], strict=True):
+        assert row["thesis"] == item.thesis == "independent explanation"
+        assert item.evidence[0].metadata == {"instrument": item.instrument}
+        assert row["evidence"][0]["metadata"] == item.evidence[0].metadata
+
+
+@pytest.mark.parametrize("change", [
+    "missing", "duplicate", "unknown", "snapshot-time", "candidate-time",
+    "evidence", "metadata", "dimensions", "state", "priority", "long", "short",
+])
+def test_review_rejects_mismatched_synthesizer_output_before_logging(tmp_path, change):
+    eastern = ZoneInfo("America/New_York")
+    earlier = datetime(2026, 11, 1, 1, 30, tzinfo=eastern, fold=0)
+    later = earlier.replace(fold=1)
+
+    class EarlierSignal(SignalProvider):
+        def collect_evidence(self, **kwargs):
+            return super().collect_evidence(**{**kwargs, "as_of": earlier})
+
+    class Mismatched(RuleBasedDecisionSynthesizer):
+        def synthesize(self, **kwargs):
+            snapshot = super().synthesize(**kwargs)
+            (item,) = snapshot.candidates
+            if change == "missing":
+                return replace(snapshot, candidates=())
+            if change == "duplicate":
+                return replace(snapshot, candidates=(item, item))
+            if change == "unknown":
+                item = replace(item, instrument="Y")
+            if change == "snapshot-time":
+                return replace(snapshot, as_of=snapshot.as_of + timedelta(days=1))
+            if change == "candidate-time":
+                item = replace(item, as_of=earlier)
+            if change == "evidence":
+                item = replace(item, evidence=())
+            if change == "metadata":
+                item.evidence[0].metadata["horizon"] = "rewritten"
+            if change == "dimensions":
+                item.risk.dimensions["unchecked"] = 0.0
+            if change == "state":
+                item = replace(item, state=DecisionState.INVESTIGATE)
+            if change == "priority":
+                item = replace(item, priority_score=1.0)
+            if change in {"long", "short"}:
+                item = replace(item, stance=DecisionStance[f"FAVOR_{change.upper()}"])
+            return replace(snapshot, candidates=(item,))
+
+    journal = DecisionJournal(tmp_path / "review.jsonl")
+    engine = AnalystReviewEngine(
+        evidence_engine=EvidenceEngine((EarlierSignal(),)),
+        risk_engine=RiskEngine((TestRiskProvider(),)),
+        synthesizer=Mismatched(), journal=journal,
+    )
+    context = {"blocker": "veto"} if change in {"state", "priority", "long", "short"} else {}
+    with pytest.raises(ValueError, match="synthesizer"):
+        engine.review(instruments=("X",), as_of=later, context_by_instrument={"X": context})
+    assert not journal.entries()
 
 
 @pytest.mark.parametrize(
