@@ -9,6 +9,7 @@ from bstocks_alpha.validation import (
     CostModel,
     apply_cost_model,
     chronological_holdout,
+    purge_overlapping_labels,
     summarize_holdout,
 )
 
@@ -224,6 +225,78 @@ def test_holdout_uses_the_observed_exit_across_dst_midnight() -> None:
     assert split.frame.height == outcomes.height
 
 
+def test_legacy_join_collision_cannot_hide_a_cross_date_exit_or_shorten_borrow(tmp_path):
+    # An older forward join kept a stale left timestamp and computed lag from it.
+    # Its true match was renamed by Polars and landed exactly on the TEST boundary.
+    boundary = epoch_ms(datetime(2026, 11, 2, tzinfo=NY))
+    labels = pl.DataFrame({
+        "market_date": ["2026-11-01", "2026-11-02"],
+        "observed_timestamp_ms": [boundary - 1_500, boundary],
+        "preferred_side": ["SHORT", "SHORT"], "horizon_s": [1, 1],
+        "_future_timestamp_ms": [boundary - 500, None],
+        "_future_timestamp_ms_right": [boundary, None],
+        "forward_match_lag_ms": [0, None],
+        "forward_trade_return_bps": [-300.0, None],
+    })
+    path = tmp_path / "forward_outcomes.parquet"
+    labels.write_parquet(path)
+    saved = pl.read_parquet(path)
+    with pytest.raises(ValueError, match="_future_timestamp_ms_right"):
+        chronological_holdout(saved)
+    with pytest.raises(ValueError, match="_future_timestamp_ms_right"):
+        apply_cost_model(saved, CostModel(0, 0, 864))
+    assert pl.read_parquet(path).equals(labels)
+
+
+@pytest.mark.parametrize("field", ["bid", "ask", "mid", "basis_bps"])
+def test_legacy_price_collision_blocks_costs_and_fold_reuse_even_without_borrow(field):
+    # Older exports dropped the unsuffixed price after using it. A null on the
+    # right may mean an unmatched label was incorrectly filled from the left.
+    suffix = f"_future_{field}_right"
+    labels = pl.DataFrame({
+        "market_date": ["2026-09-01"], "sample": ["TRAIN"],
+        "preferred_side": ["LONG"], "forward_trade_return_bps": [50.0],
+        "_future_timestamp_ms": [epoch_ms(datetime(2026, 9, 1, 12, tzinfo=NY))],
+        suffix: [None],
+    })
+    with pytest.raises(ValueError, match=suffix):
+        apply_cost_model(labels, CostModel(0, 0, 0))
+    with pytest.raises(ValueError, match=suffix):
+        chronological_holdout(labels)
+    net_only = labels.rename({"forward_trade_return_bps": "net_forward_trade_return_bps"})
+    with pytest.raises(ValueError, match=suffix):
+        purge_overlapping_labels(net_only, train_before="2026-09-02", test_through="2026-09-03")
+
+
+@pytest.mark.parametrize("label", ["forward_mid_return_bps", "basis_convergence_bps"])
+def test_projected_outcomes_still_need_unambiguous_in_window_exits(label):
+    boundary = epoch_ms(datetime(2026, 11, 2, tzinfo=NY))
+    projected = pl.DataFrame({
+        "market_date": ["2026-11-01", "2026-11-02"],
+        label: [2.0, None],
+        "_future_timestamp_ms": [boundary, None],
+    })
+    split = chronological_holdout(projected)
+    assert split.frame["sample"].to_list() == ["PURGED", "TEST"]
+    collision = projected.with_columns(_future_mid_right=pl.lit(99.0))
+    for frame in (collision, collision.head(1)):
+        with pytest.raises(ValueError, match="_future_mid_right"):
+            chronological_holdout(frame)
+    with pytest.raises(ValueError, match="Missing _future_timestamp_ms"):
+        chronological_holdout(projected.drop("_future_timestamp_ms"))
+
+
+def test_legacy_lag_and_unrelated_extension_columns_remain_usable():
+    labels = pl.DataFrame({
+        "preferred_side": ["SHORT"], "horizon_s": [1], "forward_match_lag_ms": [500],
+        "forward_trade_return_bps": [10.0], "symbol_right": ["TEST"],
+        "_future_volume_right": [20], "_future_bid_right_note": ["note"],
+    })
+    priced = apply_cost_model(labels, CostModel(0, 0, 864))
+    assert priced["borrow_cost_bps"].item() == pytest.approx(0.015)
+    assert priced.select(labels.columns).equals(labels)
+
+
 def test_holdout_rejects_a_scored_label_without_a_verifiable_exit() -> None:
     frame = pl.DataFrame(
         {"market_date": ["2026-09-01", "2026-09-02"], "net_forward_trade_return_bps": [5.0, 2.0]}
@@ -257,3 +330,5 @@ def test_holdout_summary_uses_net_returns() -> None:
     test_row = summary.filter(pl.col("sample") == "TEST").to_dicts()[0]
     assert test_row["mean_net_forward_trade_bps"] == pytest.approx(-10.0)
     assert test_row["net_positive_rate"] == pytest.approx(0.0)
+    with pytest.raises(ValueError, match="_future_ask_right"):
+        summarize_holdout(outcomes.with_columns(_future_ask_right=pl.lit(103.0)))

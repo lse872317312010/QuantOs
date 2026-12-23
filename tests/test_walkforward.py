@@ -63,6 +63,23 @@ def test_walk_forward_returns_empty_when_history_is_too_short() -> None:
     assert result.is_empty()
 
 
+def test_walk_forward_rejects_a_shadowed_exit_on_the_first_test_date() -> None:
+    rows = [outcome(f"2026-09-{day:02d}", float(day)) for day in range(1, 5)]
+    boundary_exit = rows[3]["_future_timestamp_ms"]
+    # With the actual exit, the third training row crosses into the first TEST date.
+    actual = pl.DataFrame([*rows[:2], rows[2] | {"_future_timestamp_ms": boundary_exit}, rows[3]])
+    options = {
+        "train_size_dates": 3, "test_size_dates": 1, "purged_size_dates": 0, "min_train_dates": 2,
+    }
+    fold = walk_forward_threshold_report(actual, **options).row(0, named=True)
+    assert fold["train_matched_trades"] == 2 and fold["fold_purged_train_labels"] == 1
+    ambiguous = pl.DataFrame(rows).with_columns(
+        actual["_future_timestamp_ms"].alias("_future_timestamp_ms_right")
+    )
+    with pytest.raises(ValueError, match="_future_timestamp_ms_right"):
+        walk_forward_threshold_report(ambiguous, **options)
+
+
 @pytest.mark.parametrize("gap", [0, 1])
 def test_walk_forward_repurges_actual_exits_for_each_fold(gap: int) -> None:
     rows = [outcome(f"2026-09-{day:02d}", float(day)) for day in range(1, 10)]

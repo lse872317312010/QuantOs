@@ -6,6 +6,8 @@ import numpy as np
 import polars as pl
 from scipy.stats import bootstrap
 
+from .validation import reject_ambiguous_exits
+
 BOOTSTRAP_GROUP_KEYS = (
     "sample",
     "horizon_s",
@@ -31,6 +33,7 @@ def daily_net_summary(outcomes: pl.DataFrame) -> pl.DataFrame:
     missing = sorted(required - set(outcomes.columns))
     if missing:
         raise ValueError(f"Daily summary missing required columns: {missing}")
+    reject_ambiguous_exits(outcomes.columns)
 
     return (
         outcomes.filter(

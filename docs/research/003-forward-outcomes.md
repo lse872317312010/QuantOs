@@ -75,6 +75,26 @@ the grouped Polars join it checks adjacent exit and target times for reversals,
 including across chunks. Results remain ordered by observation time, symbol
 and horizon. An unmatched entry keeps a null exit and return.
 
+Use original observations as input. Forward labels, matched prices and times,
+target times, horizons, split assignments and modeled costs are reserved for
+the analysis that generates them. A filtered copy of earlier outcomes can
+otherwise pair a new exit price with an older timestamp or reuse an old price.
+Either can distort a return, a holding cost or the date of a validation boundary.
+
+Check old outcome tables for `_future_timestamp_ms_right`, `_future_bid_right`,
+`_future_ask_right`, `_future_mid_right` and `_future_basis_bps_right`.
+Polars can add these names when a matched column already exists in the input.
+The original calculation cannot be recovered safely by deleting or renaming a
+column. Preserve the old table and derived reports, set them aside and rebuild
+from verified captures in a fresh directory. If only an aggregate or a subset
+of columns survives, the absence of these names cannot establish provenance.
+
+The [boundary checks](../../src/bstocks_alpha/validation.py) also apply to
+tables retaining just the mid-price return or the change in absolute basis.
+The [CSV regression](../../tests/test_research.py) exercises a 500 ms delay
+that puts the matched exit exactly on the next New York market date. The row
+is retained for audit and purged from training in the holdout and rolling fold.
+
 Each horizon is a positive whole number of seconds. The allowed delay is a
 nonnegative whole number of milliseconds. All observation times, target times
 and delays must fit signed 64-bit milliseconds. The output uses 64-bit integers
