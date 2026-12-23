@@ -145,6 +145,10 @@ def register_basis_csv(
                 CASE
                     WHEN known_ms IS NOT NULL
                          AND date_trunc('milliseconds', ts_capture) = ts_observed_ms
+                         -- Both sides depend on the same completed pair. Retain an
+                         -- impossible reference receipt for audit without publishing it.
+                         AND reference_timestamp_ms
+                             <= observed_timestamp_ms - reference_receive_age_ms
                     THEN greatest(make_timestamptz(known_ms * 1000), ts_capture)
                 END AS ts_available,
                 make_timestamptz(reference_timestamp_ms * 1000) AS ts_reference

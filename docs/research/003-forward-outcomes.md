@@ -25,12 +25,16 @@ Using the actual close means early-close days are handled without hard-coding 16
 ## Pair availability for offline CSV research
 
 The CSV reader preserves the decimal text of the observation, availability,
-reference event and reference lag fields until it checks for nonnegative whole
+reference event, reference lag and both receipt ages until it checks for nonnegative whole
 milliseconds. Zero-only fractions are allowed. An explicit availability time
 must be no later than sampling. Only a missing value can use the legacy stream
 update ID fallback. If the reference event column exists, each row needs a
 valid timestamp and the recorded lag must equal sample time minus event time.
-Older inputs without that column still require a nonnegative lag.
+For every row, including older inputs without an event column, require
+`reference_receive_age_ms <= reference_lag_ms <= observed_timestamp_ms`.
+For example, a reference received 20 ms before sampling cannot be based on an
+event only 10 ms before sampling. Increasing the permitted age or waiting for
+a later exit leaves that conflict unresolved.
 
 The analysis excludes late, invalid or conflicting rows from both entries and
 exits and counts them once in `unverified_or_late_observations`. It keeps the

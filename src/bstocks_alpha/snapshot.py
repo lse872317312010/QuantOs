@@ -65,7 +65,15 @@ def _observation(
     bid = float(ticker["bidPrice"])
     ask = float(ticker["askPrice"])
     ref = float(reference["referencePrice"])
-    reference_timestamp_ms = int(reference["timestamp"])
+    timestamp = reference["timestamp"]
+    if isinstance(timestamp, str) and timestamp.isascii() and timestamp.isdecimal():
+        timestamp = int(timestamp)
+    if type(timestamp) is not int or timestamp < 0:
+        raise ValueError("invalid reference timestamp")
+    # A later sampling time cannot make a future event valid at receipt.
+    reference_lag_ms = observed_timestamp_ms - timestamp
+    if not 0 <= reference_receive_age_ms <= reference_lag_ms:
+        raise ValueError("reference timestamp conflicts with receipt")
 
     if bid <= 0 or ask <= 0 or ask < bid:
         raise ValueError(f"invalid best bid/ask for {instrument.symbol}: {bid}/{ask}")
@@ -88,8 +96,8 @@ def _observation(
         mid=mid,
         spread_bps=spread_bps,
         reference_price=ref,
-        reference_timestamp_ms=reference_timestamp_ms,
-        reference_lag_ms=observed_timestamp_ms - reference_timestamp_ms,
+        reference_timestamp_ms=timestamp,
+        reference_lag_ms=reference_lag_ms,
         basis_bps=reference_basis_bps(mid, ref),
         long_convergence_bps=long_convergence_bps,
         short_convergence_bps=short_convergence_bps,

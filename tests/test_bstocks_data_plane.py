@@ -647,3 +647,58 @@ def test_whole_decimal_clocks_keep_later_pair_time_and_distinct_events(tmp_path)
             "ts_event": sampled - timedelta(milliseconds=age),
             "ts_available": available,
         }]
+
+
+@pytest.mark.parametrize("boundary", [
+    datetime(2026, 3, 8, 7, tzinfo=UTC),  # New York spring jump
+    datetime(2026, 11, 1, 6, tzinfo=UTC),  # repeated hour
+    datetime(2026, 12, 1, tzinfo=UTC),  # UTC midnight
+])
+def test_impossible_reference_receipt_cannot_refresh_either_side(tmp_path, boundary):
+    from zoneinfo import ZoneInfo
+
+    ny = ZoneInfo("America/New_York")
+    source = tmp_path / "capture.csv"
+    start = int(boundary.timestamp() * 1000)
+
+    def row(offset, lag, age, available):
+        at = boundary + timedelta(milliseconds=offset, microseconds=123)
+        ms = start + offset
+        return (
+            f"{ms},X,X,X,10,12,11,1,11,{ms - lag},{lag},1,0,{age},{ms},"
+            f"{at.astimezone(ny).isoformat()},{available}\n"
+        )
+
+    # Flat quotes. A stream row claims receipt 1 ms before the event. A later
+    # genuine update spans the clock boundary, and its pair is published late.
+    source.write_text(
+        f"{CAPTURE_HEADER},observed_at_utc,available_timestamp_ms\n"
+        + row(-4000, 0, 0, "")
+        + row(0, 0, 1, "")
+        + row(0, 0, 1, start)
+        + row(1, 2, 2, start + 2)
+    )
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    paths = register_basis_csv(catalog, source, output_dir=tmp_path / "parquet")
+    for parquet in paths:
+        assert duckdb.execute(
+            "SELECT ts_available FROM read_parquet(?) WHERE capture_sequence IN (2, 3)",
+            [str(parquet)],
+        ).fetchall() == [(None,), (None,)]
+
+    specs = (
+        SnapshotSourceQuery(BOOK_SOURCE_ID, "ts_event", "instrument_id", ("capture_sequence",), "b."),
+        SnapshotSourceQuery(
+            REFERENCE_SOURCE_ID, "ts_event", "instrument_id", ("capture_sequence",), "r.",
+        ),
+    )
+    builder = SnapshotBuilder(catalog)
+    late = boundary + timedelta(milliseconds=2)
+    for cutoff, seq, state in (
+        (late - timedelta(microseconds=1), 1, DataQualityState.STALE),
+        (late, 4, DataQualityState.HEALTHY),
+    ):
+        snap = builder.build("X.BINANCE", as_of=cutoff.astimezone(ny), sources=specs)
+        assert snap.values == {"b.capture_sequence": seq, "r.capture_sequence": seq}
+        assert [report.state for report in snap.quality] == [state, state]
+        assert [report.state for report in catalog_health(catalog, as_of=cutoff)] == [state, state]

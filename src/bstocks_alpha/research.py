@@ -29,6 +29,7 @@ EDGE_VALUES = ("long_convergence_bps", "short_convergence_bps", "gross_convergen
 MARKET_VALUES = (*QUOTE_VALUES, *EDGE_VALUES)
 PAIR_CLOCKS = (
     "observed_timestamp_ms", "available_timestamp_ms", "reference_timestamp_ms", "reference_lag_ms",
+    "book_age_ms", "reference_receive_age_ms",
 )
 REQUIRED_COLUMNS = {
     "observed_timestamp_ms",
@@ -201,7 +202,14 @@ def _verified_samples(frame: pl.DataFrame) -> pl.DataFrame:
             .then(legacy)
             .otherwise(clocks["available_timestamp_ms"] <= observed)
         )
-    valid = known & (observed > 0) & lag.is_not_null()
+    # The reference event must already have been valid when received, even
+    # for legacy captures that provide only the lag relative to sampling.
+    valid = (
+        known & (observed > 0)
+        & clocks["book_age_ms"].is_not_null()
+        & (clocks["reference_receive_age_ms"] <= lag)
+        & (lag <= observed)
+    )
     if "reference_timestamp_ms" in clocks:
         valid &= (observed - clocks["reference_timestamp_ms"]) == lag
     return frame.lazy().filter(valid).with_columns(**clocks).collect()
@@ -236,8 +244,6 @@ def _prepare_verified_signals(
 
     cleaned = frame.filter(
         _finite_values(MARKET_VALUES)
-        & (pl.col("book_age_ms") >= 0)
-        & (pl.col("reference_receive_age_ms") >= 0)
         & (pl.col("bid") > 0)
         & (pl.col("ask") >= pl.col("bid"))
         & (pl.col("mid") > 0)

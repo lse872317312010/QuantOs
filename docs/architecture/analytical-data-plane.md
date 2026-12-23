@@ -51,6 +51,15 @@ The reference event has its vendor timestamp. For bookTicker, the book timestamp
 receipt reconstructed from sample time and book age. Sampling an unchanged book preserves
 its age. The health report measures quote age. Connection status requires separate telemetry.
 
+The reference price must already be valid at its local receipt time,
+`observed_timestamp_ms - reference_receive_age_ms`. Equality is valid. A slow
+receiver clock can make this check fail. The REST scanner records a per-symbol
+failure, and stream sampling skips the inconsistent pair. On CSV import, both
+Parquet rows retain their capture sequence with null availability. A later sample
+or publication time cannot repair the original receipt. Earlier valid observations
+keep aging. A consistent pair published late still appears at its actual availability.
+Preserve older catalogs and rebuild from the original CSV in a fresh directory.
+
 ### Replaying existing captures
 
 1. Preserve the original CSV, Parquet, research outputs and journal. Register the CSV into
