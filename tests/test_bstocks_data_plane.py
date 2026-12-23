@@ -108,6 +108,8 @@ def write_capture(path, price, delay=0, header=CAPTURE_HEADER):
 @pytest.mark.parametrize(("capture_time", "available_delay_ms", "update_id", "expected"), [
     ("2026-11-30T06:46:08.774783+00:00", 0, "", 783),
     ("2026-11-30T06:46:08.774783000Z", 0, "", 783),
+    ("  2026-11-30 12:31:08.774783000+05:45  ", 0, "", 783),
+    ("2026-11-29T23:16:08.774783-07:30", None, "7", 783),
     ("2026-11-30T06:46:08.7747839Z", 0, "", None),
     ("2026-11-30T14:46:08.7747830000001+08:00", None, "7", None),
     ("2026-11-30T01:46:08.774000001-05:00", 1, "7", None),
@@ -116,6 +118,9 @@ def write_capture(path, price, delay=0, header=CAPTURE_HEADER):
     ("2026-11-30T06:46:08.774783Z", None, "7", 783),
     ("2026-11-30T06:46:08.774783Z", None, "", None),
     ("", 0, "", 0),
+    ("   ", None, "7", 0),
+    ("   ", None, "", None),
+    ("\u00a0", None, "7", None),
     ("2026-11-30T06:46:08.774783", 0, "", None),
     ("2026-11-30T06:46:08.775783Z", 0, "", None),
     ("invalid", 0, "", None),
@@ -132,6 +137,7 @@ def test_capture_availability_preserves_precise_clock(
         f"{CAPTURE_HEADER},observed_at_utc,available_timestamp_ms\n"
         f"{observed_ms},X,X,X,10,12,11,1,11,{observed_ms},0,1,0,0,{update_id},"
         f"{capture_time},{available_ms}\n",
+        encoding="utf-8",
     )
     catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
     register_basis_csv(catalog, source, output_dir=tmp_path / "parquet")
@@ -158,6 +164,45 @@ def test_capture_availability_preserves_precise_clock(
                 source_id, as_of=cutoff, timestamp_column="ts_event", columns=("ts_available",),
             )
             assert rows == [{"ts_available": cutoff}]
+
+
+def test_normalized_invalid_iso_clocks_cannot_replace_a_verified_pair(tmp_path):
+    # DuckDB can normalize invalid offsets and 24:00 to this exact UTC instant.
+    at = datetime(2026, 1, 2, tzinfo=UTC)
+    ms = int(at.timestamp() * 1000)
+    bad = (
+        "2026-01-02T01:00:00+00:60",
+        "2025-12-31T23:00:00-25:00",
+        "2026-01-03T00:00:00+24:00",
+        "2026-01-01T24:00:00Z",
+        "2026-01-01T23:59:60Z",
+        "2026/01/02 00:00:00Z",
+        "2026-1-2T00:00:00Z",
+        "2026-01-02T0:0:0Z",
+        "2026-01-02  00:00:00Z",
+        "2026-01-02T00:00:00.+00:00",
+        "2026-01-02T00:00Z",
+        "2026-01-02Z",
+        "\t2026-01-02T00:00:00Z",
+    )
+    source = tmp_path / "capture.csv"
+    row = f"{ms},X,X,X,10,12,11,1,11,{ms},0,1,0,0,7,"
+    source.write_text(
+        f"{CAPTURE_HEADER},observed_at_utc,available_timestamp_ms\n"
+        f"{row}2026-01-02T00:00:00Z,{ms}\n"
+        + "".join(f"{row}{text},{ms + 1}\n" for text in bad)
+    )
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    paths = register_basis_csv(catalog, source, output_dir=tmp_path / "parquet")
+    for path in paths:
+        assert duckdb.execute(
+            "SELECT ts_available FROM read_parquet(?) ORDER BY capture_sequence", [str(path)],
+        ).fetchall() == [(at,)] + [(None,)] * len(bad)
+    for source_id in (BOOK_SOURCE_ID, REFERENCE_SOURCE_ID):
+        assert catalog.query_as_of(
+            source_id, as_of=at + timedelta(seconds=1), timestamp_column="ts_event",
+            columns=("capture_sequence",), limit=len(bad) + 1,
+        ) == [{"capture_sequence": 1}]
 
 
 def test_unrepresentable_capture_stays_archived_without_shadowing_prior_pair(tmp_path):

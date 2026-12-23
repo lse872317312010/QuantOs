@@ -103,14 +103,20 @@ def register_basis_csv(
         capture_time = "ts_observed_ms"
         if "observed_at_utc" in columns:
             csv_types["observed_at_utc"] = "VARCHAR"
-            # Keep the original text so a missing timezone cannot be supplied by DuckDB.
-            capture_time = """
+            # DuckDB normalizes 24:00 and offsets such as +00:60, and truncates
+            # submicrosecond digits. Check the collector's format before conversion.
+            hhmm = "([01][0-9]|2[0-3]):[0-5][0-9]"
+            iso_clock = (
+                "[0-9]{4}-[0-9]{2}-[0-9]{2}[T ]"
+                f"{hhmm}:[0-5][0-9]"
+                "([.][0-9]{1,6}0*)?"
+                f"(Z|[+-]{hhmm})"
+            )
+            capture_time = f"""
                 CASE
-                    WHEN NULLIF(trim(observed_at_utc), '') IS NULL THEN ts_observed_ms
-                    -- TIMESTAMPTZ truncates beyond microseconds. Never backdate a capture.
-                    WHEN regexp_matches(observed_at_utc, '[.][0-9]{6}0*[1-9]') THEN NULL
-                    WHEN regexp_matches(trim(observed_at_utc), '(Z|[+-][0-9]{2}:[0-9]{2})$')
-                    THEN TRY_CAST(observed_at_utc AS TIMESTAMPTZ)
+                    WHEN NULLIF(trim(observed_at_utc, ' '), '') IS NULL THEN ts_observed_ms
+                    WHEN regexp_full_match(trim(observed_at_utc, ' '), '{iso_clock}')
+                    THEN TRY_CAST(trim(observed_at_utc, ' ') AS TIMESTAMPTZ)
                 END
             """
         con.execute(
