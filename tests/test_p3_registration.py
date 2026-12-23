@@ -1079,3 +1079,117 @@ def test_recovery_uses_one_snapshot_across_concurrent_commit(journal, args, monk
     with pytest.raises(ValueError, match="receipt count"):
         journal.verify_recovery((first.digest,))
     assert journal.verify_recovery((first.digest, committed[0].digest)) == 2
+
+
+@pytest.mark.parametrize("difference", [-1, 0, 1])
+def test_reviewed_registration_window_checks_transaction_time(
+    journal, args, demo, monkeypatch, difference,
+):
+    eastern = ZoneInfo("America/New_York")
+    first = datetime(2026, 11, 1, 1, 10, tzinfo=eastern, fold=0)
+    deadline = first.replace(fold=1)
+    limit = deadline.astimezone(UTC)
+    now = first.astimezone(UTC)
+    plan, item, _ = args
+    plan = replace(
+        plan, register_before=deadline,
+        hypothesis=replace(plan.hypothesis, registered_at=first),
+    )
+    assert plan.register_before == limit
+    assert plan.fingerprint(item) == replace(plan, register_before=limit).fingerprint(item)
+    review = demo.fixture_review(plan, item, first)
+    # Hold an actual SQLite write lock across the registration deadline.
+    original_open = reg._open
+    waiting = Event()
+
+    @contextmanager
+    def observe_lock(*a, **kw):
+        with original_open(*a, **kw) as db:
+            def trace(statement):
+                if statement == "BEGIN IMMEDIATE":
+                    waiting.set()
+
+            db.set_trace_callback(trace)
+            yield db
+
+    monkeypatch.setattr(reg, "_now", lambda: now)
+    with monkeypatch.context() as patch, ThreadPoolExecutor(1) as worker:
+        patch.setattr(reg, "_open", observe_lock)
+        with closing(sqlite3.connect(journal.path)) as blocker:
+            blocker.execute("BEGIN IMMEDIATE")
+            result = worker.submit(journal.register, plan, item, review)
+            assert waiting.wait(timeout=5) and not result.done()
+            now = limit + timedelta(microseconds=difference)
+            blocker.rollback()
+        if difference >= 0:
+            with pytest.raises(ValueError, match="expired"):
+                result.result(timeout=5)
+            assert not journal.entries("demo")
+            return
+        first_entry = result.result(timeout=5)
+    assert first_entry.recorded_at == limit - timedelta(microseconds=1)
+    assert first_entry.target_end == first_entry.recorded_at + timedelta(hours=1)
+    assert json.loads(first_entry.payload)["proposal"]["register_before"] == limit.isoformat()
+    now = limit + timedelta(days=2)
+    reopened = reg.ForecastJournal(journal.path)
+    assert reopened.register(plan, item, review) == first_entry
+    assert reopened.verify_recovery((first_entry.digest,)) == 1
+    assert reopened.entries("demo") == (first_entry,)
+
+
+def test_cannot_drop_or_extend_expiry_using_the_same_review(journal, demo, args, monkeypatch):
+    plan, item, original_review = args
+    limit = demo.AT + timedelta(minutes=10)
+    bounded = replace(plan, register_before=limit)
+    review = demo.fixture_review(bounded, item, demo.AT)
+    monkeypatch.setattr(reg, "_now", lambda: demo.AT)
+    for other in (plan, replace(plan, register_before=limit + timedelta(microseconds=1))):
+        with pytest.raises(ValueError, match="approved review"):
+            journal.register(other, item, review)
+    with pytest.raises(ValueError, match="approved review"):
+        journal.register(bounded, item, original_review)
+    assert journal.entries("demo") == ()
+    with pytest.raises(ValueError, match="timezone-aware"):
+        replace(plan, register_before=limit.replace(tzinfo=None))
+    with pytest.raises(ValueError, match="after draft"):
+        replace(plan, register_before=demo.AT)
+    # No new field is added to the wire representation of an unbounded rehearsal.
+    entry = journal.register(*args)
+    assert "register_before" not in json.loads(entry.payload)["proposal"]
+    assert entry.digest == reg.ForecastJournal(journal.path).register(*args).digest
+
+
+def test_recovery_rechecks_registration_window(journal, demo, args, monkeypatch, tmp_path):
+    plan, item, _ = args
+    stop = demo.AT + timedelta(seconds=1)
+    plan = replace(plan, register_before=stop)
+    review = demo.fixture_review(plan, item, demo.AT)
+    donor = reg.ForecastJournal.create(tmp_path / "donor.sqlite")
+    monkeypatch.setattr(reg, "_now", lambda: demo.AT)
+    row = donor.register(plan, item, review)
+    # A damaged import moved both clocks but kept the original approved payload.
+    wrong = replace(row, recorded_at=stop, target_end=stop + timedelta(hours=1))
+    _import_damaged_event(journal.path, wrong, reversed_order=True)
+    with pytest.raises(ValueError, match="registration chain"):
+        journal.verify_recovery((wrong.digest,))
+    with pytest.raises(ValueError, match="registration chain"):
+        journal.register(plan, item, review)
+
+
+def test_registration_window_round_trips_without_losing_submicroseconds(
+    journal, demo, args, monkeypatch,
+):
+    import pandas as pd
+
+    plan, item, _ = args
+    at = pd.Timestamp(demo.AT)
+    monkeypatch.setattr(reg, "_now", lambda: demo.AT)
+    for invalid in (pd.NaT, at + pd.Timedelta(1, "ns"), at + pd.Timedelta(999, "ns")):
+        with pytest.raises(ValueError):
+            replace(plan, register_before=invalid)
+    assert journal.entries("demo") == ()
+    bounded = replace(plan, register_before=at + pd.Timedelta(1000, "ns"))
+    review = demo.fixture_review(bounded, item, demo.AT)
+    first = journal.register(bounded, item, review)
+    assert journal.verify_recovery((first.digest,)) == 1
+    assert journal.register(bounded, item, review) == first
