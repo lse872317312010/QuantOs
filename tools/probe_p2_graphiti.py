@@ -65,7 +65,7 @@ def citations(archive, versions, roles):
     items = {}
     for v, labels in zip(versions, roles, strict=True):
         for number, role in labels.items():
-            provider = FomcStatementEvidenceProvider(archive, URI, number)
+            provider = FomcStatementEvidenceProvider(archive, v.canonical_uri, number)
             link = provider.evidence_link(v.available_at, version_id=v.version_id)
             items[link.evidence_id] = (link, number, role)
     if len(items) != sum(map(len, roles)) or len(items) > LIMIT:
@@ -101,32 +101,47 @@ async def fetch_edges(driver, cutoff, *, publication_only=False):
     )
 
 
-def verified_hits(archive, items, edges, cutoff):
-    """Fail closed on incomplete projections, then resolve the authoritative revision."""
-    cutoff = as_utc(cutoff)
-    expected = {k for k, (link, _, _) in items.items() if link.available_at <= cutoff}
+def _check_edges(items, edges, cutoff, uri, *, publication_only=False):
+    expected = {
+        key for key, (link, _, _) in items.items()
+        if (link.published_at if publication_only else link.available_at) <= cutoff
+    }
     if len(edges) != len(expected) or {e.uuid for e in edges} != expected:
         raise ValueError("missing, duplicate, unexpected or premature edge")
-    if not edges:
-        return []
-    active = archive.as_of(URI, cutoff)
-    hits = []
     for edge in edges:
         link, number, role = items[edge.uuid]
         if (
-            edge.source_node_uuid != GROUP or edge.target_node_uuid != edge.uuid
+            link.source_uri != uri or link.evidence_id != edge.uuid
+            or edge.source_node_uuid != GROUP or edge.target_node_uuid != edge.uuid
             or edge.group_id != GROUP or edge.name != role.value
             or as_utc(edge.created_at) != link.available_at
             or as_utc(edge.valid_at) != link.published_at
             or edge.attributes.get("version_id") != link.content_sha256
             or edge.attributes.get("family") != link.source_family
+            or edge.fact != f"paragraph-{number}"
+            or edge.expired_at is not None or edge.invalid_at is not None
+            or edge.attributes.get("source_uuid") != edge.source_node_uuid
+            or edge.attributes.get("target_uuid") != edge.target_node_uuid
         ):
             raise ValueError("inconsistent citation metadata")
+
+
+def verified_hits(archive, items, edges, cutoff, *, uri=URI):
+    """Fail closed on incomplete projections, then resolve the authoritative revision."""
+    cutoff = as_utc(cutoff)
+    _check_edges(items, edges, cutoff, uri)
+    if not edges:
+        return []
+    active = archive.as_of(uri, cutoff)
+    hits = []
+    for edge in edges:
+        link, number, role = items[edge.uuid]
+        # A superseded edge can still carry a wrong receipt time under the same ID.
+        provider = FomcStatementEvidenceProvider(archive, uri, number)
+        if provider.evidence_link(cutoff, version_id=link.content_sha256) != link:
+            raise ValueError("archive backlink mismatch")
         if link.content_sha256 != active.version_id:
             continue
-        provider = FomcStatementEvidenceProvider(archive, URI, number)
-        if provider.evidence_link(cutoff, version_id=active.version_id) != link:
-            raise ValueError("archive backlink mismatch")
         hits.append({
             "id": edge.uuid, "role": role.value, "paragraph": number,
             "version": active.version_id, "family": link.source_family,
@@ -136,7 +151,7 @@ def verified_hits(archive, items, edges, cutoff):
     return sorted(hits, key=lambda item: item["paragraph"])
 
 
-async def replay(archive, versions, roles):
+async def replay(archive, versions, roles, *, include_links=False):
     from graphiti_core.driver.relate_driver import RelateDriver
 
     items = citations(archive, versions, roles)
@@ -148,12 +163,16 @@ async def replay(archive, versions, roles):
             for cutoff in (v.available_at - TICK, v.available_at):
                 unsafe = await fetch_edges(driver, cutoff, publication_only=True)
                 known = await fetch_edges(driver, cutoff)
-                hits = verified_hits(archive, items, known, cutoff)
+                _check_edges(items, unsafe, cutoff, v.canonical_uri, publication_only=True)
+                hits = verified_hits(archive, items, known, cutoff, uri=v.canonical_uri)
                 frames.append({
                     "cutoff": cutoff.isoformat(), "publishedOnly": len(unsafe),
                     "known": len(known), "active": hits,
                     "families": len({hit["family"] for hit in hits}),
                 })
+                if include_links:
+                    # In-memory only, keyed by actual graph hits including history.
+                    frames[-1]["known_links"] = {e.uuid: items[e.uuid] for e in known}
         return frames
     finally:
         await driver.close()

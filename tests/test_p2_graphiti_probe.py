@@ -46,9 +46,13 @@ def sample(tmp_path, monkeypatch, probe):
             uuid=key, name=role.value, source_node_uuid=probe.GROUP,
             target_node_uuid=key, group_id=probe.GROUP,
             created_at=link.available_at, valid_at=link.published_at,
-            attributes={"version_id": link.content_sha256, "family": link.source_family},
+            fact=f"paragraph-{number}", expired_at=None, invalid_at=None,
+            attributes={
+                "version_id": link.content_sha256, "family": link.source_family,
+                "source_uuid": probe.GROUP, "target_uuid": key,
+            },
         )
-        for key, (link, _, role) in items.items()
+        for key, (link, number, role) in items.items()
     ]
     return archive, versions, items, edges
 
@@ -80,7 +84,7 @@ def test_premature_incomplete_and_duplicate_graph_sets_are_rejected(probe, sampl
             probe.verified_hits(archive, items, wrong, at)
 
 
-@pytest.mark.parametrize("attribute", ["name", "target_node_uuid", "group_id", "family"])
+@pytest.mark.parametrize("attribute", ["name", "target_node_uuid", "group_id", "family", "fact", "invalid_at"])
 def test_graph_cannot_relabel_evidence(probe, sample, attribute):
     archive, versions, items, edges = sample
     if attribute == "family":
