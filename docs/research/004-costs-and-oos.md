@@ -30,6 +30,18 @@ this duration from their recorded match lag. A missing or inconsistent duration 
 positive-rate short costs and net returns null. Unmatched labels stay in coverage counts with
 null total cost. A matched long or a zero borrow rate incurs zero borrow.
 
+For historical labels, both recorded endpoints take precedence. If the lag is absent
+or null, those endpoints suffice. A supplied lag must agree exactly. With only a lag,
+the holding time is the positive whole-second horizon in milliseconds plus the
+nonnegative whole-millisecond lag. If one endpoint survives, reconstructing the other
+must stay within the nonnegative signed 64-bit millisecond range. The same bound
+applies to all recorded clocks and durations.
+
+The calculation widens integers before arithmetic. A narrow integer could previously
+turn an early exit into a valid hold or a long delay into negative borrow. Legacy
+floating-point clocks must be whole and distinguish adjacent integers (below
+`2^24` for Float32 or `2^53` for Float64). An invalid lag cannot stand in for a null.
+
 The run configuration records `short_borrow_time_basis`. Preserve previous outputs that used
 the requested horizon. Recompute affected short-cost comparisons from the original observations
 in a separate output directory before using them for validation.

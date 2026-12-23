@@ -100,6 +100,83 @@ def test_recorded_exit_cannot_precede_target_or_disagree_with_match_lag() -> Non
     assert costs == [None, None, None, pytest.approx(0.01001)]
 
 
+def _legacy_short_costs(**columns):
+    # One basis point per millisecond makes the recovered duration directly observable.
+    labels = pl.DataFrame(columns).with_columns(
+        preferred_side=pl.lit("SHORT"), forward_trade_return_bps=pl.lit(10.0),
+    )
+    priced = apply_cost_model(labels, CostModel(0, 0, 86_400_000))
+    return priced["borrow_cost_bps"].to_list()
+
+
+def test_legacy_integer_clocks_widen_before_seconds_conversion_and_lag_addition():
+    clocks = {
+        "horizon_s": pl.Series([30 * 86_400, 50 * 86_400, 1], dtype=pl.Int32),
+        "forward_match_lag_ms": pl.Series([25, 25, 2**31 - 500], dtype=pl.Int32),
+    }
+    assert _legacy_short_costs(**clocks) == [2_592_000_025, 4_320_000_025, 2**31 + 500]
+    assert _legacy_short_costs(
+        **clocks, observed_timestamp_ms=[1000] * 3,
+        _future_timestamp_ms=[2_592_001_025, 25_033_729, 2**31 + 1500],
+    ) == [2_592_000_025, None, 2**31 + 500]
+
+
+def test_unsigned_exit_before_entry_cannot_wrap_to_a_valid_duration():
+    clocks = {
+        "horizon_s": [1, 1],
+        "observed_timestamp_ms": pl.Series([2**32 - 500, 500], dtype=pl.UInt32),
+        "_future_timestamp_ms": pl.Series([500, 1501], dtype=pl.UInt32),
+    }
+    assert _legacy_short_costs(**clocks) == [None, 1001]
+    assert _legacy_short_costs(**clocks, forward_match_lag_ms=[0, None]) == [None, 1001]
+    # Mixed UInt64 and Int64 operands can silently lose the deciding millisecond.
+    assert _legacy_short_costs(
+        horizon_s=[1, 1], observed_timestamp_ms=pl.Series([2**53 + 1] * 2, dtype=pl.UInt64),
+        _future_timestamp_ms=[2**53 + 1000, 2**53 + 1001],
+    ) == [None, 1000]
+
+
+def test_legacy_lag_and_reconstructed_clocks_must_fit_int64():
+    maximum = 2**63 - 1
+    assert _legacy_short_costs(
+        horizon_s=[1, 1, 2**64 // 1000 + 1],
+        forward_match_lag_ms=[maximum - 1000, maximum - 999, 0],
+    ) == [float(maximum), None, None]
+    timing = {"horizon_s": [1, 1], "forward_match_lag_ms": [0, 0]}
+    assert _legacy_short_costs(
+        **timing, observed_timestamp_ms=[maximum - 1000, maximum - 999],
+    ) == [1000, None]
+    assert _legacy_short_costs(**timing, _future_timestamp_ms=[1000, 999]) == [1000, None]
+
+
+@pytest.mark.parametrize("lag", [
+    [None, 0.5], [None, float("inf")], [None, False], [None, "invalid"],
+    pl.Series([None, 2**64 - 1], dtype=pl.UInt64),
+])
+def test_invalid_lag_is_not_a_missing_lag(lag):
+    assert _legacy_short_costs(
+        horizon_s=[1.0, 1.0], forward_match_lag_ms=lag,
+        observed_timestamp_ms=[500.0, 500.0], _future_timestamp_ms=[1500.0, 1500.0],
+    ) == [1000, None]
+
+
+def test_legacy_float_times_must_be_whole_before_conversion():
+    assert _legacy_short_costs(
+        horizon_s=[1.0, 1.5, 1.0], forward_match_lag_ms=[25.0, 0.0, 0.5],
+    ) == [1025, None, None]
+    assert _legacy_short_costs(
+        horizon_s=[1], observed_timestamp_ms=[500.5], _future_timestamp_ms=[1500.5],
+    ) == [None]
+
+
+@pytest.mark.parametrize(("dtype", "limit"), [(pl.Float32, 2**24), (pl.Float64, 2**53)])
+def test_legacy_float_clocks_must_still_distinguish_adjacent_milliseconds(dtype, limit):
+    assert _legacy_short_costs(
+        horizon_s=[1, 1], observed_timestamp_ms=[limit - 1001, limit - 1000],
+        _future_timestamp_ms=pl.Series([limit - 1, limit], dtype=dtype),
+    ) == [1000, None]
+
+
 @pytest.mark.parametrize("rate", [float("nan"), float("inf")])
 def test_non_finite_borrow_rate_is_rejected(rate: float) -> None:
     with pytest.raises(ValueError, match="finite"):
