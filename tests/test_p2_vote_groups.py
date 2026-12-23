@@ -349,3 +349,36 @@ def test_rebuild_uses_exact_parent_even_at_equal_availability(probe, tmp_path, m
         assert diff.before.link.evidence_id != diff.after.link.evidence_id
         snapshots.append(diff)
     assert snapshots[0] == snapshots[1]
+
+
+def test_reconciled_dissent_keeps_shared_preference_and_revision_boundary(probe, tmp_path):
+    archive = FomcArchive(AnalyticalCatalog(tmp_path / "shared.duckdb"))
+    names = AGAINST + SECOND + "."
+    tally = TALLY.replace("3 vote", "2 vote")
+    first = add_version(archive, [tally, names])
+    revised = add_version(archive, [TALLY, TEXT], first.version_id)
+    reopened = FomcArchive(archive.catalog)
+    tick = timedelta(microseconds=1)
+    with pytest.raises(SourceAvailabilityError):
+        probe.reconciled_dissent(reopened, URI, first.available_at - tick)
+    assert probe.inspect_vote(reopened, URI, first.available_at, 2).groups == ()
+    vote = probe.reconciled_dissent(reopened, URI, revised.available_at - tick)
+    assert vote.link == FomcStatementEvidenceProvider(reopened, URI, 2).evidence_link(
+        first.available_at
+    )
+    group, = vote.groups
+    assert group.voters == ("Eva Brown", "Fred Young")
+    assert first.paragraph(vote.paragraph)[slice(*group.span)] == SECOND
+    updated = probe.reconciled_dissent(reopened, URI, revised.available_at)
+    assert updated.link.content_sha256 == revised.version_id
+    assert len(updated.groups) == 2
+
+
+@pytest.mark.parametrize("paragraphs", [
+    [TEXT], [TALLY], [TALLY, TEXT, TEXT], [TALLY, AGAINST + SECOND + "."],
+    [TALLY, TEXT, "Another member voted against the action."],
+])
+def test_reconciled_dissent_abstains_on_unresolved_evidence(probe, tmp_path, paragraphs):
+    archive = FomcArchive(AnalyticalCatalog(tmp_path / "unresolved.duckdb"))
+    version = add_version(archive, paragraphs)
+    assert probe.reconciled_dissent(archive, URI, version.available_at) is None

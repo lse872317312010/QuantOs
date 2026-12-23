@@ -220,3 +220,15 @@ def compare_dissent(archive: FomcArchive, uri: str, cutoff: datetime) -> Dissent
         only_before=tuple(sorted(old.keys() - new.keys())),
         only_after=tuple(sorted(new.keys() - old.keys())),
     )
+
+
+def reconciled_dissent(archive: FomcArchive, uri: str, cutoff: datetime) -> VoteParagraph | None:
+    """Return cited dissent only when the active tally and named list reconcile.
+
+    None means abstention, never unanimity. The two-clause experiment stays separate.
+    """
+    counts, votes = _scan(archive, archive.as_of(uri, cutoff), cutoff)
+    if counts["status"] not in {"named-counts-match", "dissent-count-only-match"}:
+        return None
+    vote, = votes
+    return vote
