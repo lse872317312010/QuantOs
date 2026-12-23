@@ -1,10 +1,12 @@
-# Expose only Python sources in the data package. Keep nested captures private.
+data/
+!/src/quantos/data/
+# Order matters for Git and both Hatchling archives. Only expose data package source.
 /src/quantos/data/**
 !/src/quantos/data/**/
 !/src/quantos/data/**/*.py
 !/src/quantos/data/**/*.pyi
-data/
-!/src/quantos/data/
+# Match nested files explicitly even when a builder walks an ignored directory.
+/src/quantos/data/**/data/**
 
 .venv/
 __pycache__/
