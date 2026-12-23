@@ -179,6 +179,19 @@ def _whole_ms(name: str) -> pl.Expr:
     )
 
 
+def _capture_matches(observed: pl.Expr) -> pl.Expr:
+    """Check the optional ISO clock without changing the millisecond research key."""
+    text = pl.col("observed_at_utc").cast(pl.String).str.strip_chars(" ")
+    # Chrono accepts leap seconds and silently discards sub-microsecond digits.
+    # Require the collector's offset and lossless precision before comparing instants.
+    exact = text.str.contains(
+        r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-5][0-9]"
+        r"(?:[.][0-9]{1,6}0*)?(?:Z|[+-][0-9]{2}:[0-9]{2})$"
+    )
+    instant = text.str.to_datetime("%+", time_unit="us", time_zone="UTC", strict=False)
+    return (text.fill_null("") == "") | (exact & (instant.dt.epoch("ms") == observed))
+
+
 def _verified_samples(frame: pl.DataFrame) -> pl.DataFrame:
     """Keep only pairs known at sampling, before choosing entries or exits."""
     _require_columns(frame)
@@ -212,6 +225,8 @@ def _verified_samples(frame: pl.DataFrame) -> pl.DataFrame:
     )
     if "reference_timestamp_ms" in clocks:
         valid &= (observed - clocks["reference_timestamp_ms"]) == lag
+    if "observed_at_utc" in frame.columns:
+        valid &= _capture_matches(observed)
     return frame.lazy().filter(valid).with_columns(**clocks).collect()
 
 
@@ -454,9 +469,8 @@ def analyze_file(
         raise FileNotFoundError(source)
 
     # CSV inference can erase tiny fractions before the availability check.
-    raw = pl.read_csv(
-        source, schema_overrides=dict.fromkeys((*PAIR_CLOCKS, "book_update_id"), pl.String),
-    )
+    text_columns = (*PAIR_CLOCKS, "book_update_id", "observed_at_utc")
+    raw = pl.read_csv(source, schema_overrides=dict.fromkeys(text_columns, pl.String))
     input_count = raw.height
     verified = _verified_samples(raw)
     unverified_count = input_count - verified.height
