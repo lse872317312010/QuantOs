@@ -12,9 +12,7 @@ import polars as pl
 from quantos.contracts import Evidence, EvidenceDomain
 from quantos.data import DataQualityState, MarketSnapshot
 
-
-def _float(value: Any) -> float:
-    return float(value)
+from .features.basis import quote_basis
 
 
 class BStocksBasisEvidenceProvider:
@@ -40,16 +38,11 @@ class BStocksBasisEvidenceProvider:
         if any(snapshot.values.get(key) is None for key in required):
             return ()
 
-        bid = _float(snapshot.values["book_bid"])
-        ask = _float(snapshot.values["book_ask"])
-        reference = _float(snapshot.values["reference_price"])
-        if bid <= 0 or ask < bid or reference <= 0:
-            raise ValueError("invalid bStocks book/reference values")
-
-        mid = (bid + ask) / 2.0
-        basis_bps = (mid / reference - 1.0) * 10_000.0
-        long_edge_bps = (reference / ask - 1.0) * 10_000.0
-        short_edge_bps = (bid / reference - 1.0) * 10_000.0
+        quote = quote_basis(
+            snapshot.values["book_bid"], snapshot.values["book_ask"], snapshot.values["reference_price"]
+        )
+        long_edge_bps = quote.long_edge_bps
+        short_edge_bps = quote.short_edge_bps
 
         if long_edge_bps >= short_edge_bps:
             stance = "LONG"
@@ -82,7 +75,7 @@ class BStocksBasisEvidenceProvider:
                 directional_score=directional_score,
                 metadata={
                     "instrument": instrument,
-                    "basis_bps": basis_bps,
+                    "basis_bps": quote.basis_bps,
                     "long_edge_bps": long_edge_bps,
                     "short_edge_bps": short_edge_bps,
                     "preferred_side": stance,
