@@ -45,6 +45,7 @@ key refreshes the feed even when the price stays flat. Accurate receiver time ma
 updates ahead of the receiver are discarded until clocks agree. These rules apply within one
 collector run. Existing sampled files retain their recorded values.
 
+Local receipt times use integer nanoseconds rounded down to milliseconds.
 Update IDs must fit the nonnegative range of a signed 64-bit integer. A larger ID counts as
 `invalid_value` and cannot block later valid updates. For each symbol and feed, the collector
 remembers the latest valid local receipt time even when it rejects the payload. Only accepted
@@ -70,7 +71,9 @@ Each SDK callback has one outcome:
 - `clock_rollback` precedes the previous receipt. `future_timestamp` is a reference valid
   after receipt.
 - `missing_field` lacks a required field. `invalid_value` includes malformed keys, nonpositive
-  or nonfinite prices and crossed books.
+  or nonfinite prices, crossed books and prices that overflow the midpoint calculation.
+- `symbol_mismatch` identifies a message for another instrument on a named subscription.
+  It cannot advance either instrument's receipt clock.
 
 Rejected updates preserve both the previous value and receipt time. These counts exclude
 messages lost before the callback or rejected by the SDK. They do not measure network loss.

@@ -89,12 +89,21 @@ class LiveBasisState:
 
     @staticmethod
     def _now_ms() -> int:
-        return int(time.time() * 1000)
+        return time.time_ns() // 1_000_000
 
-    def on_book(self, data: Any, received_timestamp_ms: int | None = None) -> None:
-        self._book_counts[self._apply_book(data, received_timestamp_ms)] += 1
+    def on_book(
+        self,
+        data: Any,
+        received_timestamp_ms: int | None = None,
+        *,
+        expected_symbol: str | None = None,
+    ) -> None:
+        result = self._apply_book(data, received_timestamp_ms, expected_symbol)
+        self._book_counts[result] += 1
 
-    def _apply_book(self, data: Any, received_timestamp_ms: int | None) -> str:
+    def _apply_book(
+        self, data: Any, received_timestamp_ms: int | None, expected_symbol: str | None
+    ) -> str:
         received = self._now_ms() if received_timestamp_ms is None else received_timestamp_ms
         symbol = getattr(data, "s", None)
         bid = getattr(data, "b", None)
@@ -102,6 +111,8 @@ class LiveBasisState:
         if not isinstance(symbol, str) or not symbol.strip():
             return "missing_field"
         key = symbol.upper()
+        if expected_symbol is not None and key != expected_symbol.upper():
+            return "symbol_mismatch"
         update_id = getattr(data, "u", None)
         try:
             in_order = _record_receipt(self._book_clocks, key, received)
@@ -112,7 +123,9 @@ class LiveBasisState:
                 update_id = _sequence(update_id)
         except (ValueError, TypeError, OverflowError):
             return "invalid_value"
-        if ask < bid:
+        # Snapshot midpoints use (bid + ask) / 2. Reject overflow before
+        # consuming the update ID, independently of the current reference.
+        if ask < bid or not math.isfinite(bid + ask):
             return "invalid_value"
         if not in_order:
             return "clock_rollback"
@@ -128,10 +141,19 @@ class LiveBasisState:
         self._books[key] = _BookState(bid, ask, update_id, received)
         return "accepted"
 
-    def on_reference(self, data: Any, received_timestamp_ms: int | None = None) -> None:
-        self._reference_counts[self._apply_reference(data, received_timestamp_ms)] += 1
+    def on_reference(
+        self,
+        data: Any,
+        received_timestamp_ms: int | None = None,
+        *,
+        expected_symbol: str | None = None,
+    ) -> None:
+        result = self._apply_reference(data, received_timestamp_ms, expected_symbol)
+        self._reference_counts[result] += 1
 
-    def _apply_reference(self, data: Any, received_timestamp_ms: int | None) -> str:
+    def _apply_reference(
+        self, data: Any, received_timestamp_ms: int | None, expected_symbol: str | None
+    ) -> str:
         received = self._now_ms() if received_timestamp_ms is None else received_timestamp_ms
         symbol = getattr(data, "s", None)
         price = getattr(data, "r", None)
@@ -139,6 +161,8 @@ class LiveBasisState:
         if not isinstance(symbol, str) or not symbol.strip():
             return "missing_field"
         key = symbol.upper()
+        if expected_symbol is not None and key != expected_symbol.upper():
+            return "symbol_mismatch"
         try:
             in_order = _record_receipt(self._reference_clocks, key, received)
             if price is None or valid_at is None:
