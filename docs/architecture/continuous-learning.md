@@ -187,19 +187,21 @@ Outside the learning contract module:
 - actual probability scoring, automatic backtesting, strategy promotion or order submission.
 
 The [system architecture](system-platform.md) maps implemented interfaces and record ownership.
-The [roadmap](../../ROADMAP.md) defines the remaining acceptance gates:
+The owner accepted [P1](p1-acceptance.md) on 2026-12-23. The
+[FOMC and market-data example](p1-fomc-provenance.md) documents joint availability at the
+agreed cutoff. The acceptance record lists the outstanding checks separately.
 
-1. Complete P1 with field evidence for connection health and the approved source review. The
-   [FOMC and market-data example](p1-fomc-provenance.md) already documents joint availability.
-2. Demonstrate point-in-time retrieval of source-linked supporting and contrary evidence, including
+[The roadmap](../../ROADMAP.md) puts P2 next. The following steps cover P2 through P5.
+
+1. Demonstrate point-in-time retrieval of source-linked supporting and contrary evidence, including
    late revisions and rebuilding the projection. Evaluate Graphiti against that requirement.
-3. Extend the existing workspace with human review and a single transactional forecast register.
+2. Extend the existing workspace with human review and a single transactional forecast register.
    Verify idempotency, conflicting retries, appended revisions and recovery. Evaluate LangGraph only
    if this workflow exposes a coordination gap.
-4. Freeze the experiment specification and versioned inputs; reuse the existing research pipeline
+3. Freeze the experiment specification and versioned inputs; reuse the existing research pipeline
    and compare against a simple benchmark. Introduce experiment tracking or another replay engine
    only for an evidenced gap.
-5. Resolve an actual preregistered forecast after maturity and render the case through the analyst
+4. Resolve an actual preregistered forecast after maturity and render the case through the analyst
    workspace. Assess calibration when enough representative labels are available.
 
 A green unit test proves a contract, not financial efficacy. A complete slice must also
