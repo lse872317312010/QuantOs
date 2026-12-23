@@ -4,7 +4,7 @@
 
 ## 2026-12-23 所有者验收决定
 
-项目所有者已明确确认 **P1 验收通过**。本次决定对应 [#124](https://github.com/lse872317312010/QuantOs/pull/124) 合入后的交付。验收基线为主线 [`33dd7b9`](https://github.com/lse872317312010/QuantOs/commit/33dd7b9e4ce603be8077ac7f29a50143f059ff63)，[该提交的 CI](https://github.com/lse872317312010/QuantOs/actions/runs/51360162954/job/158678028909) 通过 Ruff 和 998 项测试。下一阶段 P2 尚未验收。
+项目所有者已明确确认 **P1 验收通过**。本次决定对应 [#124](https://github.com/lse872317312010/QuantOs/pull/124) 合入后的交付。验收基线为主线 [`33dd7b9`](https://github.com/lse872317312010/QuantOs/commit/33dd7b9e4ce603be8077ac7f29a50143f059ff63)，[该提交的 CI](https://github.com/lse872317312010/QuantOs/actions/runs/51360162954/job/158678028909) 通过 Ruff 和 998 项测试。下一阶段的决定见 [P2 验收记录](p2-acceptance.md)。
 
 - **历史依据。** [#52 的正文归档](https://github.com/lse872317312010/QuantOs/pull/52)与 [#56 的配对行情](https://github.com/lse872317312010/QuantOs/pull/56)记录了 #23 指定的共同截止点。12 月三批现场回放与本次临时归档只作补充。
 - **复核留项。** 交付环境缺少 11 月 30 日的 `statements.duckdb` 和 `live_snapshot.csv`，分项程序返回 2。未取得原机重跑结果。本次验收未附三项事实抽查和两类来源许可、费用的逐项回执。[人工核对表](#人工核对记录)保留待核状态，原始机器报告不变。

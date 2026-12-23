@@ -27,10 +27,10 @@ Automatic order submission and autonomous capital allocation are not the product
 
 | 路径 | 当前能力 | 下一项验收 |
 | --- | --- | --- |
-| 人工审阅 | 行情时点快照与资料引用进入证据收集，独立风险检查参与决策合成，输出审阅快照和 Markdown 简报。 | [复核 P2 时点与反证](docs/architecture/p2-acceptance.md)，回查原文位置。 |
-| 投资学习 | 假设、预测和结果类型已实现，可校验依据是否在登记时可用、结果是否成熟。 | 按 P2–P5 接通反证检索、事务登记、独立验证和真实到期复盘。 |
+| 人工审阅 | 行情时点快照与资料引用进入证据收集，独立风险检查参与决策合成，输出审阅快照和 Markdown 简报。可离线[按时点回查声明与反证](docs/architecture/p2-acceptance.md)。 | 在真实假设卡中保留原文引用、反证和人工审核记录。 |
+| 投资学习 | 假设、预测和结果类型已实现，可校验依据是否在登记时可用、结果是否成熟。 | 按 P3 验证事前登记、并发重试、版本追加和恢复。 |
 
-P0 和 [P1](docs/architecture/p1-acceptance.md) 已由所有者验收。[P2 工程复核](docs/architecture/p2-acceptance.md)已完成，待所有者验收。运行和验收状态见 [ROADMAP.md](ROADMAP.md)。
+P0、[P1](docs/architecture/p1-acceptance.md) 和 [P2](docs/architecture/p2-acceptance.md) 已由所有者验收。P2 限于五份已知声明和合成修订的离线复核。下一门槛为 P3「可证伪假设与持久化事前登记」，见[路线图](ROADMAP.md)。
 
 ## Core packages
 
