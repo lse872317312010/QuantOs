@@ -45,6 +45,14 @@ key refreshes the feed even when the price stays flat. Accurate receiver time ma
 updates ahead of the receiver are discarded until clocks agree. These rules apply within one
 collector run. Existing sampled files retain their recorded values.
 
+Update IDs must fit the nonnegative range of a signed 64-bit integer. A larger ID counts as
+`invalid_value` and cannot block later valid updates. For each symbol and feed, the collector
+remembers the latest valid local receipt time even when it rejects the payload. Only accepted
+updates set quote ages. A sample earlier than either receipt or the previous UTC sample is
+skipped for that symbol. An in-order sample attempt bounds later receipts on both feeds,
+including a feed that was missing at that attempt. Once the clock catches up, a newer key can
+be accepted at the same millisecond. These checks cannot repair previously captured files.
+
 ## Reading callback counts
 
 Save stdout alongside the CSV. Each nonempty `ws_quality=` JSON line contains the UTC
