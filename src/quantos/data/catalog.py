@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -46,6 +47,27 @@ def _parquet_read(source_id: str, operation: str) -> Iterator[None]:
 class RegisteredSource:
     source: DataSource
     parquet_path: str | None
+
+
+def _relative_parquet(path: str) -> bool:
+    return not Path(path).is_absolute() and not re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", path)
+
+
+def _registration_path(path: str | Path | None) -> str | None:
+    if path is None:
+        return None
+    text = str(path)
+    if not _relative_parquet(text):
+        return text
+    # DuckDB interprets a leading ~/ but not ./~/. Preserve user-supplied
+    # globs and .. components, including those following a directory symlink.
+    home = text.startswith("~/")
+    if text.startswith("~") and not home:
+        raise SourceAvailabilityError("ambiguous home-relative Parquet path")
+    base = Path.home() if home else Path.cwd()
+    if not text or Path(text).anchor or any(c in str(base) for c in "*?["):
+        raise SourceAvailabilityError("cannot safely anchor relative Parquet path")
+    return str(base / (text[2:].lstrip("/") if home else text))
 
 
 def _pinned_file(source: DataSource, path: str | Path | None) -> tuple[Path, str] | None:
@@ -97,11 +119,40 @@ class AnalyticalCatalog:
 
     def __init__(self, path: str | Path = "data/quantos.duckdb") -> None:
         self.path = str(path)
+        self._file: tuple[Path, Path, os.stat_result] | None = None
         parent = Path(self.path).parent
         if self.path != ":memory:":
             parent.mkdir(parents=True, exist_ok=True)
         with self.connection() as con:
             self._ensure_schema(con)
+            # Bind to the file DuckDB opened, leaving its in-memory names intact.
+            (filename,) = con.execute(
+                "SELECT path FROM system.main.duckdb_databases() "
+                "WHERE database_name = current_database()"
+            ).fetchone()
+            if filename is not None:
+                # DuckDB 1.4 can name the write-ahead log after a file symlink.
+                # Keep its last component, while binding the parent and target.
+                opened = Path(filename)
+                entry = opened.parent.resolve(strict=True) / opened.name
+                self._file = entry, entry.resolve(strict=True), entry.stat()
+                self.path = str(entry)
+
+    def _check_file(self) -> None:
+        # A catalog grows and checkpoints. Pin its identity, not its size or mtime.
+        if self._file is None:
+            return
+        entry, target, identity = self._file
+        try:
+            if (
+                self.path == str(entry)
+                and entry.resolve(strict=True) == target
+                and os.path.samestat(identity, entry.stat())
+            ):
+                return
+        except (OSError, RuntimeError) as exc:
+            raise SourceAvailabilityError("cannot locate original catalog file") from exc
+        raise SourceAvailabilityError("catalog file was redirected or replaced")
 
     @contextmanager
     def connection(
@@ -110,6 +161,8 @@ class AnalyticalCatalog:
         if existing is not None:
             yield existing
             return
+        # Reopening a missing database would silently create a new one.
+        self._check_file()
         con = duckdb.connect(self.path)
         try:
             con.execute("SET TimeZone = 'UTC'")
@@ -161,7 +214,9 @@ class AnalyticalCatalog:
         self, source: DataSource, *, parquet_path: str | Path | None = None,
         connection: duckdb.DuckDBPyConnection | None = None,
     ) -> None:
+        # A digest still requires a literal absolute path from the caller.
         _pinned_file(source, parquet_path)
+        dataset = _registration_path(parquet_path)
         with self.connection(connection) as con:
             con.execute(
                 """
@@ -175,7 +230,7 @@ class AnalyticalCatalog:
                     source.expected_interval_s,
                     source.description,
                     json.dumps(source.metadata, sort_keys=True),
-                    str(parquet_path) if parquet_path is not None else None,
+                    dataset,
                 ],
             )
 
@@ -301,6 +356,11 @@ class AnalyticalCatalog:
         if registration.source.source_id != source_id:
             raise ValueError("registration belongs to a different source")
         parquet_path = registration.parquet_path
+        if _relative_parquet(parquet_path):
+            # Legacy rows did not record their registration directory.
+            raise SourceAvailabilityError(
+                f"{source_id} needs re-registration of relative Parquet path"
+            )
         metadata = registration.source.metadata
         with _verified_parquet(registration), self.connection() as con:
             availability = metadata.get("availability_column", "ts_received")

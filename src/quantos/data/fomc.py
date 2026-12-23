@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from html.parser import HTMLParser
-from pathlib import Path
 
 from quantos.time import as_utc
 
@@ -175,7 +174,7 @@ class FomcArchive:
 
     def __init__(self, catalog: AnalyticalCatalog) -> None:
         self.catalog = catalog
-        self.raw_storage_path = str(Path(catalog.path).resolve())
+        self.raw_storage_path = catalog.path
         with catalog.connection() as con:
             con.execute(
                 """
