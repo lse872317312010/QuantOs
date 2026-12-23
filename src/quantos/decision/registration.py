@@ -58,6 +58,18 @@ class ForecastDraft:
     prompt_version: str
     supersedes: str | None = None
     supersedes_digest: str | None = None
+    register_before: datetime | None = None
+
+    def __post_init__(self) -> None:
+        if self.register_before is not None:
+            limit = as_utc(self.register_before)
+            # The journal reads ISO timestamps back at Python datetime precision.
+            stored = datetime.combine(limit.date(), limit.timetz())
+            if stored != limit:
+                raise ValueError("registration deadline must be exact in microseconds")
+            if limit <= self.hypothesis.registered_at:
+                raise ValueError("registration deadline must be after draft time")
+            object.__setattr__(self, "register_before", stored)
 
     def _proposal(self, candidate: DecisionCandidate) -> dict:
         _required(
@@ -108,6 +120,9 @@ class ForecastDraft:
             ):
                 raise ValueError("citation provenance mismatch")
         proposal = asdict(self)
+        if self.register_before is None:
+            # Keep the exact historical representation for unbounded rehearsals.
+            del proposal["register_before"]
         proposal["draft_at"] = proposal["hypothesis"].pop("registered_at")
         # Bind the entire reviewed snapshot without storing free-form source text twice.
         proposal["candidate_sha256"] = _digest(_encode(asdict(candidate)))
@@ -301,6 +316,10 @@ def _check_revision(entry: JournalEntry, previous: JournalEntry | None) -> None:
         )
         draft_at = as_utc(datetime.fromisoformat(proposal["draft_at"]))
         as_of = as_utc(datetime.fromisoformat(proposal["as_of"]))
+        if "register_before" in proposal:
+            limit = as_utc(datetime.fromisoformat(proposal["register_before"]))
+            if entry.recorded_at >= limit:
+                raise ValueError("registration outside approved window")
         if previous is None:
             linked = proposal.get("supersedes_digest") is None
         elif "supersedes_digest" in proposal:
@@ -504,6 +523,8 @@ class ForecastJournal:
             now = _now()
             if review.reviewed_at > now or (head and head.recorded_at > review.reviewed_at):
                 raise ValueError("future or stale review")
+            if draft.register_before is not None and now >= draft.register_before:
+                raise ValueError("approved registration window expired")
             # Both actual registrations are stamped inside the write transaction.
             hypothesis = replace(h, registered_at=now)
             target = (
