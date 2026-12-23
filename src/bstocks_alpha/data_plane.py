@@ -12,10 +12,14 @@ import duckdb
 
 from quantos.data import AnalyticalCatalog, DataSource, Instrument, SnapshotSourceQuery
 
-from .capture_time import ISO_CAPTURE_PATTERN
+from .capture_time import ISO_CAPTURE_PATTERN, check_capture_header
 
 BOOK_SOURCE_ID = "binance.bstocks.book"
 REFERENCE_SOURCE_ID = "binance.bstocks.reference"
+_DERIVED_COLUMNS = {
+    "capture_sequence", "ts_observed_ms", "known_ms", "ts_capture",
+    "instrument_id", "ts_book", "ts_reference", "ts_available",
+}
 
 
 def paired_basis_queries(
@@ -78,6 +82,7 @@ def register_basis_csv(
 ) -> tuple[Path, Path]:
     """Split a paired capture into book and reference Parquet sources.
 
+    Each symbol must be nonblank. Its exact text identifies both feeds.
     Epoch clocks and receipt ages must be nonnegative whole milliseconds
     in decimal notation (an all-zero fractional part is allowed). Invalid
     values abort both exports and leave any previously registered pair in place.
@@ -96,13 +101,23 @@ def register_basis_csv(
         book_path = Path(staging) / "book.parquet"
         reference_path = Path(staging) / "reference.parquet"
 
-        columns = con.read_csv(str(source), header=True).columns
+        columns = con.read_csv(str(source), header=False, all_varchar=True).fetchone() or ()
+        check_capture_header(columns)
+        if "symbol" not in columns:
+            raise ValueError("CSV capture requires a symbol column")
+        # DuckDB matches identifiers without regard to ASCII case. A CSV field
+        # carried through SELECT * can take precedence over our computed alias.
+        conflicts = [c.strip() for c in columns if c.strip().lower() in _DERIVED_COLUMNS]
+        if conflicts:
+            raise ValueError(f"CSV capture contains derived columns: {conflicts}")
         # The original REST collector stamped the batch before fetching each
         # reference. Its precise availability cannot be recovered from the file.
         legacy_sample = "CASE WHEN book_update_id IS NOT NULL THEN observed_timestamp_ms END"
         # Inference can erase small fractions, and a direct BIGINT cast rounds them.
         # Validate original text before deriving event or availability timestamps.
         csv_types = {
+            # Numeric or Boolean inference can collapse distinct instrument keys.
+            "symbol": "VARCHAR",
             "book_update_id": "VARCHAR",
             "observed_timestamp_ms": "VARCHAR",
             "reference_timestamp_ms": "VARCHAR",
@@ -187,6 +202,20 @@ def register_basis_csv(
         # All subsequent exports use only the materialized table.
         if _capture_identity(source) != before:
             raise ValueError("CSV capture changed during import")
+        instruments = con.execute(
+            """
+            SELECT DISTINCT
+                instrument_id,
+                symbol,
+                base_asset,
+                inferred_underlying_ticker
+            FROM basis
+            ORDER BY instrument_id
+            """
+        ).fetchall()
+        if any(not isinstance(s, str) or not s.strip() for _, s, _, _ in instruments):
+            raise ValueError("Every symbol must be nonblank")
+
         con.execute(
             """
             COPY (
@@ -225,18 +254,6 @@ def register_basis_csv(
             """,
             [str(reference_path)],
         )
-        instruments = con.execute(
-            """
-            SELECT DISTINCT
-                instrument_id,
-                symbol,
-                base_asset,
-                inferred_underlying_ticker
-            FROM basis
-            ORDER BY instrument_id
-            """
-        ).fetchall()
-
         book_path, book_digest = _publish_parquet(book_path, target)
         reference_path, reference_digest = _publish_parquet(reference_path, target)
 

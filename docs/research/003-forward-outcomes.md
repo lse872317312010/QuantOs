@@ -62,6 +62,14 @@ checks in force. Rerun from the original CSV to recheck prior signal and exit fi
 
 ## Forward matching
 
+Preserve `symbol` as a nonblank string. CSV inference could previously turn
+`001` into `1` and select a different instrument's exit. A later cast cannot
+recover the original key. Rebuild affected runs from verified raw observations
+in a new directory. The [catalog importer](../architecture/analytical-data-plane.md)
+and research reader check original header names before duplicates can be renamed.
+Use the collector's exact optional clock names. Invalid symbols stop the batch
+before filtering, even when a quote would have been too old for analysis.
+
 For a signal at timestamp t and horizon H, the analysis finds the first same-symbol observation
 at or after t + H. The match must be no more than max_match_lag_ms after the requested target.
 This prevents a 1-second outcome from silently matching a quote many minutes later across a data

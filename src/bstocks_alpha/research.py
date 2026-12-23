@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 import exchange_calendars as xcals
 import polars as pl
 
-from .capture_time import ISO_CAPTURE_PATTERN
+from .capture_time import ISO_CAPTURE_PATTERN, check_capture_header
 from .promotion import research_promotion_gate
 from .robustness import threshold_stability_report
 from .uncertainty import daily_net_summary, date_cluster_bootstrap
@@ -67,6 +67,15 @@ def _require_columns(frame: pl.DataFrame, required: set[str] = REQUIRED_COLUMNS)
     missing = sorted(required - set(frame.columns))
     if missing:
         raise ValueError(f"Dataset is missing required columns: {missing}")
+
+
+def _require_symbols(frame: pl.DataFrame) -> None:
+    # Follow quote_audit's key rule. Trim only to detect blanks, never to join.
+    if (
+        frame.schema.get("symbol") != pl.String
+        or frame["symbol"].str.strip_chars().eq("").fill_null(True).any()
+    ):
+        raise ValueError("Every symbol must be a nonblank string in the original observations")
 
 
 def _to_epoch_ms(value: datetime) -> int:
@@ -232,8 +241,10 @@ def _latest_observation(signals: pl.DataFrame) -> datetime:
 
 def _verified_samples(frame: pl.DataFrame) -> pl.DataFrame:
     """Keep only pairs known at sampling, before choosing entries or exits."""
+    check_capture_header(frame.columns)
     _reject_outcome_columns(frame)
     _require_columns(frame)
+    _require_symbols(frame)
     clocks = {name: _whole_ms(name) for name in PAIR_CLOCKS if name in frame.columns}
     observed = clocks["observed_timestamp_ms"]
     lag = clocks["reference_lag_ms"]
@@ -352,6 +363,7 @@ def forward_outcomes(
             pl.lit(None, dtype=pl.Float64).alias("forward_trade_return_bps"),
         ).head(0)
 
+    _require_symbols(signals)
     # A millisecond timestamp alone cannot order multiple observations of one
     # symbol. Do not let input order decide an exit or inflate the sample count.
     if signals.select("symbol", "observed_timestamp_ms").is_duplicated().any():
@@ -521,9 +533,13 @@ def analyze_file(
     if not source.exists():
         raise FileNotFoundError(source)
 
-    # CSV inference can erase tiny fractions before the availability check.
-    text_columns = (*PAIR_CLOCKS, "book_update_id", "observed_at_utc")
-    raw = pl.read_csv(source, schema_overrides=dict.fromkeys(text_columns, pl.String))
+    # Inference can erase fractional clocks and merge distinct symbols such as 001 and 1.
+    text_columns = (*PAIR_CLOCKS, "book_update_id", "observed_at_utc", "symbol")
+    with source.open("rb") as handle:
+        header = pl.read_csv(handle, has_header=False, infer_schema=False, n_rows=1)
+        check_capture_header(header.row(0))
+        handle.seek(0)
+        raw = pl.read_csv(handle, schema_overrides=dict.fromkeys(text_columns, pl.String))
     if "available_timestamp_ms" in raw.columns:
         # CSV writers can quote a missing receipt as "". Preserve every nonempty token.
         raw = raw.with_columns(pl.col("available_timestamp_ms").replace("", None))

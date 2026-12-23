@@ -105,6 +105,107 @@ def write_capture(path, price, delay=0, header=CAPTURE_HEADER):
     )
 
 
+@pytest.mark.parametrize(("first", "other"), [
+    ("1.0", "1"), ("True", "true"), ("1e3", "1000"), ("001", "1"), (" A ", "A"),
+])
+def test_symbol_text_survives_both_feeds_and_catalog_lookup(tmp_path, first, other):
+    path = tmp_path / "capture.csv"
+    symbols = (first, other, first)
+    path.write_text(f"{CAPTURE_HEADER}\n" + "".join(
+        f"{CAPTURE_MS + n},{symbol},X,X,10,12,11,1,11,{CAPTURE_MS + n},0,1,0,0,7\n"
+        for n, symbol in enumerate(symbols)
+    ))
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    paths = register_basis_csv(catalog, path, output_dir=tmp_path / "parquet")
+    keys = {(i.instrument_id, i.symbol, i.raw_symbol) for i in catalog.list_instruments()}
+    assert keys == {(s + ".BINANCE", s, s) for s in symbols}
+    for source_id, parquet in zip((BOOK_SOURCE_ID, REFERENCE_SOURCE_ID), paths, strict=True):
+        assert duckdb.execute(
+            "SELECT instrument_id FROM read_parquet(?) ORDER BY capture_sequence", [str(parquet)],
+        ).fetchall() == [(s + ".BINANCE",) for s in symbols]
+        # The middle row belongs to the other instrument, even under type inference.
+        assert catalog.query_as_of(
+            source_id, as_of=datetime.fromtimestamp((CAPTURE_MS + 1) / 1000, UTC),
+            timestamp_column="ts_event", instrument_column="instrument_id",
+            instrument_id=first + ".BINANCE", columns=("capture_sequence",),
+        ) == [{"capture_sequence": 1}]
+
+
+@pytest.mark.parametrize("bad", ["", '""', "  ", "\t\u2003"])
+def test_invalid_symbol_cannot_publish_or_replace_a_pair(tmp_path, bad):
+    path, output = tmp_path / "capture.csv", tmp_path / "parquet"
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    write_capture(path, 10)
+    before = register_basis_csv(catalog, path, output_dir=output)
+    sources, instruments = catalog.registered_sources(), catalog.list_instruments()
+    path.write_text(
+        f"{CAPTURE_HEADER}\n"
+        f"{CAPTURE_MS},Y,Y,Y,20,22,21,1,21,{CAPTURE_MS},0,1,0,0,7\n"
+        f"{CAPTURE_MS},{bad},Z,Z,30,32,31,1,31,{CAPTURE_MS},0,1,0,0,8\n"
+    )
+    with pytest.raises(ValueError, match="symbol"):
+        register_basis_csv(catalog, path, output_dir=output)
+    reopened = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    assert reopened.registered_sources() == sources
+    assert reopened.list_instruments() == instruments
+    assert set(output.iterdir()) == set(before)
+
+
+def test_missing_symbol_column_cannot_publish_a_pair(tmp_path):
+    path, output = tmp_path / "capture.csv", tmp_path / "parquet"
+    write_capture(path, 10, header=CAPTURE_HEADER.replace(",symbol,", ",ticker,"))
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    with pytest.raises(ValueError, match="symbol"):
+        register_basis_csv(catalog, path, output_dir=output)
+    assert not list(output.glob("*.parquet"))
+    assert not catalog.list_instruments() and not catalog.list_sources()
+
+
+@pytest.mark.parametrize("field", [
+    "capture_sequence", "ts_observed_ms", "known_ms", "ts_capture",
+    "instrument_id", "ts_book", "ts_reference", "ts_available",
+    "INSTRUMENT_ID", "Known_MS", "TS_AVAILABLE",
+])
+def test_csv_cannot_supply_derived_columns(tmp_path, field):
+    path, output = tmp_path / "capture.csv", tmp_path / "parquet"
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    row = f"{CAPTURE_MS},X,X,X,10,12,11,1,11,{CAPTURE_MS},0,1,0,0,7"
+    value = {
+        "capture_sequence": "91",
+        "known_ms": str(CAPTURE_MS),
+        "instrument_id": "OTHER.BINANCE",
+    }.get(field.lower(), "2026-10-03T23:59:55Z")
+    path.write_text(f"{CAPTURE_HEADER},{field}\n{row},{value}\n")
+    with pytest.raises(ValueError, match=field):
+        register_basis_csv(catalog, path, output_dir=output)
+    assert not list(output.glob("*.parquet"))
+    assert not catalog.list_instruments() and not catalog.list_sources()
+
+
+def test_shadowed_clock_cannot_publish_a_delayed_pair_early(tmp_path):
+    path, output = tmp_path / "capture.csv", tmp_path / "parquet"
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    header = f"{CAPTURE_HEADER},available_timestamp_ms,ts_available_note"
+    row = f"{CAPTURE_MS},X,X,X,10,12,11,1,11,{CAPTURE_MS},0,1,0,0,7,{CAPTURE_MS + 30_000},note"
+    path.write_text(f"{header}\n{row}\n")
+    before = register_basis_csv(catalog, path, output_dir=output)
+    sources = catalog.registered_sources()
+    path.write_text(f"{header},KNOWN_MS\n{row},{CAPTURE_MS}\n")
+    with pytest.raises(ValueError, match="KNOWN_MS"):
+        register_basis_csv(catalog, path, output_dir=output)
+
+    reopened = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    assert reopened.registered_sources() == sources
+    assert set(output.iterdir()) == set(before)
+    available = datetime.fromtimestamp(CAPTURE_MS / 1000, UTC) + timedelta(seconds=30)
+    for source in (BOOK_SOURCE_ID, REFERENCE_SOURCE_ID):
+        for cutoff in (available - timedelta(microseconds=1), available):
+            rows = reopened.query_as_of(
+                source, as_of=cutoff, timestamp_column="ts_event", columns=("ts_available",),
+            )
+            assert rows == ([] if cutoff < available else [{"ts_available": available}])
+
+
 @pytest.mark.parametrize(("capture_time", "available_delay_ms", "update_id", "expected"), [
     ("2026-11-30T06:46:08.774783+00:00", 0, "", 783),
     ("2026-11-30T06:46:08.774783000Z", 0, "", 783),
