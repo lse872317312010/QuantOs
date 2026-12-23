@@ -22,9 +22,19 @@ incoming control-message limit. The collector therefore:
 - rejects universes requiring more than 1024 streams;
 - spaces subscription requests by 0.30 seconds by default;
 - refuses a subscription delay below 0.25 seconds;
+- sends one `LIST_SUBSCRIPTIONS` request after the last delay on the same connection;
 - closes the connection as a unit instead of sending a burst of unsubscribe requests.
 
-This is intentionally thin policy around the official SDK rather than a custom socket client.
+The collector prints `subscribed` only when the server lists exactly the requested pairs
+of streams, in any order. A missing, extra or malformed entry, an error or a missing
+confirmation stops startup with `subscription_failed`. If the SDK reports terminal
+closure during startup, the collector stops waiting and cleans up. Neither failure starts
+sampling. Messages already delivered by the SDK still count toward the final quality report.
+
+This is a one-time subscription check. It cannot prove that a feed will send data or that
+it remained connected. SDK 14.0.0 and 15.1.0 default to a 20-second wait for this control
+reply. That timeout does not cover discovery, connection setup or the pacing delays.
+The earlier sessions recorded in #62 predate this check.
 
 ## Timing fields
 
@@ -35,17 +45,83 @@ Streaming observations add:
 - book_update_id: Binance bookTicker update ID when present;
 - reference_lag_ms: sample time minus Binance engine timestamp at which the reference was valid.
 
-These fields make stale observations measurable during later research.
+The streaming collector tracks ordering separately for each symbol and feed. After observing a
+book update ID, it accepts only strictly larger IDs (gaps are allowed). An unnumbered book can
+be used until the first numbered update. For reference prices, the validity timestamp must
+advance and must not be ahead of local receipt. A receipt clock that moves backwards cannot
+replace the last accepted message on that feed. Repeated or older keys, including conflicting
+prices at the same key, preserve the last accepted quote and its original receipt time. A newer
+key refreshes the feed even when the price stays flat. Accurate receiver time matters: reference
+updates ahead of the receiver are discarded until clocks agree. These rules apply within one
+collector run. Existing sampled files retain their recorded values.
+
+Local receipt times use integer nanoseconds rounded down to milliseconds.
+Update IDs must fit the nonnegative range of a signed 64-bit integer. A larger ID counts as
+`invalid_value` and cannot block later valid updates. For each symbol and feed, the collector
+remembers the latest valid local receipt time even when it rejects the payload. Only accepted
+updates set quote ages. A sample earlier than either receipt or the previous UTC sample is
+skipped for that symbol. An in-order sample attempt bounds later receipts on both feeds,
+including a feed that was missing at that attempt. Once the clock catches up, a newer key can
+be accepted at the same millisecond. These checks cannot repair previously captured files.
+
+## Reading callback counts
+
+Save stdout alongside the CSV. Each nonempty `ws_quality=` JSON line contains the UTC
+report time and counts for `book` and `reference` across all subscribed instruments.
+Add the lines for session totals. A report covers callbacks since the previous report
+(or startup), including unpaired feeds. Sampling flushes the counts before writing the
+CSV. Cleanup flushes any remainder, even on a premature close. Empty intervals emit
+nothing. A log from a collector without this feature has **unknown** rejection counts.
+
+Each SDK callback has one outcome:
+
+- `accepted` replaces the current state for that feed. Multiple updates may precede a sample.
+- `duplicate` repeats a key and its quoted prices. `conflict` changes prices at the same key.
+- `out_of_order` has an older key. `missing_update_id` follows a numbered book without an ID.
+- `clock_rollback` precedes the previous receipt. `future_timestamp` is a reference valid
+  after receipt.
+- `missing_field` lacks a required field. `invalid_value` includes malformed keys, nonpositive
+  or nonfinite prices, crossed books and prices that overflow the midpoint calculation.
+- `symbol_mismatch` identifies a message for another instrument on a named subscription.
+  It cannot advance either instrument's receipt clock.
+
+Rejected updates preserve both the previous value and receipt time. These counts exclude
+messages lost before the callback or rejected by the SDK. They do not measure network loss.
+Check connection events and sample ages separately. Reports contain no raw messages.
 
 ## Run
 
     bstocks-stream --symbols SPYBUSDT,NVDABUSDT --duration-seconds 600
+
+Omitting `--symbols` selects all eligible pairs. An explicit empty list is an error.
+For one symbol, discovery requests that symbol's metadata. For several, it filters the
+trading list before querying the requested calculations. An external calculation must
+identify the same symbol. Duplicate candidates, missing requested symbols and a scan with
+no eligible pairs stop collection before WebSocket setup.
+
+Use `--discovery-timeout-ms 12000` to allow a slower REST response. This value applies
+to each discovery request. All durations and delays must be finite. Sampling duration
+starts after subscription.
+
+With an existing HTTP(S) gateway configured in `WSS_PROXY`, add `--use-wss-proxy` to pass
+that origin to the official SDK. Supply a host without credentials, query, fragment or
+path beyond an optional trailing slash. Omit the port for the default or choose 1–65535.
+Capture stdout with the CSV. `discovery_started` and `discovery_failed` describe metadata
+lookup, `connect_requested` precedes the handshake, and `open` is the SDK's observation
+of a connection. Use `cleanup_requested` to identify a local shutdown before `close`.
+Capture ends when SDK cleanup returns. During connection replacement, the SDK may emit
+a delayed close after that boundary. The collector leaves that close unrecorded so it
+cannot enter a subsequent session. A cleanup request alone does not confirm a close.
+Keep stderr separate. SDK diagnostics and uncaught exceptions can contain upstream messages
+or paths. Review all logs locally before any authorized sharing.
 
 Default output:
 
     data/stream_basis.csv
 
 A duration <= 0 keeps sampling until the process is stopped or the upstream connection closes.
+For a positive duration the final sampling wait is capped at the remaining time. A short
+window may end with a partial interval. File writes and SDK cleanup can take additional time.
 
 ## Next step
 
