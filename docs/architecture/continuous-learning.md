@@ -196,11 +196,16 @@ five known FOMC statements, cited evidence for competing policy choices, synthet
 and projection rebuilds. The review did not authorize a persistent Graphiti or Relate
 deployment. The original evaluation scores are unchanged.
 
-[The roadmap](../../ROADMAP.md) puts P3 next. The following steps cover P3 through P5.
+[The roadmap](../../ROADMAP.md) puts P3 next. The [workspace](p3-workspace.md) can present
+one instrument's hypothesis and submit a reviewed proposal to a single designated SQLite
+journal. Synthetic runs cover concurrent retries, conflicts, revisions, withdrawals and
+recovery. The journal and existing review session handle this sequence without a separate
+orchestrator. Caller authentication and checking current input validity remain external.
+The [offline investigation](p3-review.md) has no eligible forecast.
 
-1. Extend the existing workspace with human review and a single transactional forecast register.
-   Verify idempotency, conflicting retries, appended revisions and recovery. Evaluate LangGraph only
-   if this workflow exposes a coordination gap.
+1. Record an independent human decision on the real hypothesis. With current eligible evidence,
+   obtain separate approval for an exact forecast and verify its durable pre-event registration.
+   Keep the original review and the stage decision distinct.
 2. Freeze the experiment specification and versioned inputs. Reuse the existing research pipeline
    and compare against a simple benchmark. Introduce experiment tracking or another replay engine
    only for an evidenced gap.

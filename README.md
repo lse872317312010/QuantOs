@@ -27,8 +27,8 @@ Automatic order submission and autonomous capital allocation are not the product
 
 | 路径 | 当前能力 | 下一项验收 |
 | --- | --- | --- |
-| 人工审阅 | 行情时点快照与资料引用进入证据收集，独立风险检查参与决策合成，输出审阅快照和 Markdown 简报。可离线[按时点回查声明与反证](docs/architecture/p2-acceptance.md)。 | 在真实假设卡中保留原文引用、反证和人工审核记录。 |
-| 投资学习 | 假设、预测和结果类型已实现，可校验依据是否在登记时可用、结果是否成熟。 | 按 P3 验证事前登记、并发重试、版本追加和恢复。 |
+| 人工审阅 | 可[按时点回查声明与反证](docs/architecture/p2-acceptance.md)，在[工作台](docs/architecture/p3-workspace.md)核对单标的假设、候选、证据和风险。 | [真实调查卡](docs/research/020-p3-hypothesis.md)需要单独的人工审核记录。 |
+| 投资学习 | SQLite 事前登记支持幂等重试、追加修订、撤回和恢复。合成演练覆盖了从审阅到登记的过程。 | 等待有效的真实候选和对该版本预测的明确审核。 |
 
 P0、[P1](docs/architecture/p1-acceptance.md) 和 [P2](docs/architecture/p2-acceptance.md) 已由所有者验收。P2 限于五份已知声明和合成修订的离线复核。下一门槛为 P3「可证伪假设与持久化事前登记」，见[路线图](ROADMAP.md)。
 
@@ -166,7 +166,7 @@ the original observations, historical settings and a separately versioned replay
 
 优先完成可信的持续学习闭环，而不是同时扩大框架、市场或执行深度。复用现有平台，按 `ROADMAP.md` 的 P0–P6 顺序推进：正确性 → 一类获准资料 → 时序记忆 → 研究与登记 → 可复现验证 → 到期案例 → 有证据的扩展。
 
-学习协议已进入主线；持久登记和首个真实前向案例仍须按路线图验收。
+[P3 复核记录](docs/architecture/p3-review.md)区分了真实调查、合成演练和待验收事项。当前没有用留存行情补登预测。
 
 ## Design rules
 
@@ -237,6 +237,17 @@ PYTHONPATH=src python tools/review_p2.py --body /path/to/p1-fomc-body.txt --coho
 ```
 
 成功退出说明固定材料复核完成。使用本次读入时钟。各份材料曾参与开发，原评测漏检仍保留。可另在隔离环境[重建 Graphiti 投影](docs/research/009-graphiti-asof.md#同一份归档与直接检索逐项对照)。
+
+### P3 离线复验
+
+第一条命令仅用内置合成输入和临时 SQLite 库，核对首版、修订、撤回及备份。第二条需要获准的[固定声明片段和配对行情包](docs/research/020-p3-hypothesis.md)。原件缺失时退出码为 2。
+
+```bash
+PYTHONPATH=src python tools/probe_p3_registration.py
+PYTHONPATH=src python tools/review_p3.py --body /path/to/p1-fomc-body.txt --stream /path/to/p1-spybusdt-20261212.zip
+```
+
+第二条命令应得到 `INVESTIGATE`。声明在本次临时库可见时，盘口和参考价都已过期。工具不产生预测、审批凭证或评分。
 
 Architecture decisions:
 
