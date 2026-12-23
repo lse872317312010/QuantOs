@@ -25,6 +25,16 @@ Providers should be narrow. Examples:
 `EvidenceEngine` executes providers independently. A provider exception is returned as an
 `EvidenceFailure`; valid evidence from other providers remains available.
 
+The generic liquidity, z-score and scalar regime providers require finite
+numbers and reject boolean flags. They check thresholds at construction.
+An invalid measurement or overflow in the midpoint, spread or z-score produces
+a provider failure with the affected field name and no raw input. The engine
+preserves the provider's required flag and the other observations.
+
+Missing quotes or baselines, a finite nonpositive standard deviation, a
+z-score below the configured magnitude and an absent regime metric still yield
+no claim. The engine reports an empty result only for a required provider.
+
 ## Current domains
 
 The platform currently supports:
