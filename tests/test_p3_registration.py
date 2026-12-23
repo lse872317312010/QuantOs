@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import FrozenInstanceError, asdict, replace
 from datetime import UTC, date, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from threading import Barrier, Event
 from zoneinfo import ZoneInfo
@@ -15,7 +16,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from quantos.decision import registration as reg
-from quantos.learning import SessionCloseHorizon
+from quantos.learning import EvidenceRole, KnowledgeKind, SessionCloseHorizon
 
 
 @pytest.fixture
@@ -405,6 +406,38 @@ def test_blocked_missing_ambiguous_and_tampered_inputs_fail_closed(journal, args
         with pytest.raises(ValueError, match="approved review"):
             journal.register(plan, item, decision)
     assert not journal.entries("demo")
+
+
+@pytest.mark.parametrize("declared", [None, "", "unknown", "INTERPRETATION"])
+def test_invalid_or_conflicting_declaration_is_not_a_legacy_observation(args, declared):
+    plan, candidate, _ = args
+    (source,) = candidate.evidence
+    changed = replace(source, metadata=source.metadata | {"kind": declared})
+    with pytest.raises(ValueError, match="citation provenance"):
+        plan.fingerprint(replace(candidate, evidence=(changed,)))
+
+
+def test_statistical_association_keeps_its_kind_when_used_as_counterevidence(journal, args, demo):
+    plan, candidate, _ = args
+    (source,) = candidate.evidence
+    summary = "Synthetic association between two series."
+    link = replace(
+        demo.LINK, evidence_id="association", content_sha256=sha256(summary.encode()).hexdigest(),
+        kind=KnowledgeKind.STATISTICAL_ASSOCIATION, role=EvidenceRole.CONTRADICTS,
+    )
+    metadata = source.metadata | {
+        "evidence_id": link.evidence_id, "version_id": link.content_sha256,
+        "kind": "STATISTICAL_ASSOCIATION", "role": "CONTEXT",
+    }
+    row = replace(source, summary=summary, metadata=metadata)
+    candidate = replace(candidate, evidence=(row,))
+    plan = replace(plan, hypothesis=replace(plan.hypothesis, evidence=(link,)))
+    receipt = journal.register(plan, candidate, demo.fixture_review(plan, candidate, demo.AT))
+    (entry,) = reg.ForecastJournal(journal.path).entries(plan.hypothesis.hypothesis_id)
+    assert entry.digest == receipt.digest
+    (citation,) = json.loads(entry.payload)["proposal"]["hypothesis"]["evidence"]
+    assert citation["kind"] == "STATISTICAL_ASSOCIATION"
+    assert citation["role"] == "CONTRADICTS"
 
 
 def test_future_review_and_late_evidence_are_not_backdated(journal, args, demo, monkeypatch):

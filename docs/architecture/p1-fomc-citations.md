@@ -31,3 +31,11 @@ row = resolve_fomc_link(archive, link, as_of=review_cutoff)
 ```
 
 从仓库根目录运行 `pytest -q tests/test_fomc_links.py`。[演练](../../tests/test_fomc_links.py)使用合成正文和模拟审核，重开 SQLite 登记与 DuckDB 归档后核对原段。回读不能证明归档真实性、审核者身份或提取实现从未变化。核对真实样例仍需[原件、独立段落摘要和人工抽查](../research/014-p1-pair-replay.md)。
+
+## 登记前核对知识类别
+
+[登记演练](../../src/quantos/decision/registration.py)在生成审核指纹和登记前都会比对候选证据的 `metadata["kind"]` 与引用的 `EvidenceLink.kind`。同一段 FOMC 原文的类别始终是观察。假设可以选择支持、反对或背景角色。若要提出解释或因果假设，应另行记录推断，保留原观察的引用。
+
+旧适配器未提供 `kind` 时仅兼容 `OBSERVATION`。显式空值、未知类别或不一致的类别都会被拒绝。自定义适配器应在生成候选快照前，按实际来源将 [KnowledgeKind](../../src/quantos/learning.py) 的值写入证据元数据。统计关联应写入 `metadata["kind"] = KnowledgeKind.STATISTICAL_ASSOCIATION.value`，引用使用 `kind=KnowledgeKind.STATISTICAL_ASSOCIATION`。解释和因果假设分别使用 `INTERPRETATION` 和 `CAUSAL_HYPOTHESIS`。使用不同角色不改变这些类别。
+
+检查只确认引用与候选证据的声明一致。若两者同时标错，仍需独立核对原始来源、候选快照及统计计算。已有登记按原样保留，不重写、不重新评价。再次提交不合规的旧请求也会被拒绝，可通过原登记回执查阅历史。
