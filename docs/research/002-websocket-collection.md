@@ -25,11 +25,22 @@ incoming control-message limit. The collector therefore:
 - sends one `LIST_SUBSCRIPTIONS` request after the last delay on the same connection;
 - closes the connection as a unit instead of sending a burst of unsubscribe requests.
 
+Before subscribing, the collector registers connection callbacks. SDK 14.0.0 and
+15.1.0 report `open` immediately for each connected socket. A missing callback
+interface, empty socket list or missing opening signal stops the run with
+`callbacks_unavailable`. Use an SDK that reports connection events before retrying.
+
 The collector prints `subscribed` only when the server lists exactly the requested pairs
-of streams, in any order. A missing, extra or malformed entry, an error or a missing
-confirmation stops startup with `subscription_failed`. If the SDK reports terminal
-closure during startup, the collector stops waiting and cleans up. Neither failure starts
-sampling. Messages already delivered by the SDK still count toward the final quality report.
+of streams, in any order. A missing, extra or malformed entry, an error in the control
+reply or a missing confirmation stops startup with `subscription_failed`.
+
+An SDK `reconnect` or `close` during startup or sampling ends the run with a
+`ConnectionError`. A replacement can delay or suppress the old socket's close event.
+The collector stops writing samples as soon as it receives the reconnect event, even
+when both cached prices are still fresh. Cleanup reports any remaining callback counts.
+Resume with a new collection to confirm subscriptions again and get fresh messages
+on both feeds. A standalone `error` is logged because the SDK can reject an individual
+message while the connection remains usable.
 
 This is a one-time subscription check. It cannot prove that a feed will send data or that
 it remained connected. SDK 14.0.0 and 15.1.0 default to a 20-second wait for this control
@@ -119,7 +130,7 @@ Default output:
 
     data/stream_basis.csv
 
-A duration <= 0 keeps sampling until the process is stopped or the upstream connection closes.
+A duration <= 0 keeps sampling until the process stops or the SDK signals close or reconnect.
 For a positive duration the final sampling wait is capped at the remaining time. A short
 window may end with a partial interval. File writes and SDK cleanup can take additional time.
 

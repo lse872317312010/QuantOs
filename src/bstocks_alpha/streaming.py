@@ -354,12 +354,27 @@ async def collect_stream(
     # The generated market subscriptions select the empty URL path in SDK 14.
     if hasattr(streams, "url_paths") and streams.url_paths is None:
         streams.url_paths = [""]
-    terminal_close = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    interrupted: asyncio.Future[str] = loop.create_future()
+    opened: set[str] = set()
     forwarding_events = True
 
     def report_event(event: str, connection_id: str, *_payload: Any) -> None:
-        if forwarding_events:
-            _transport_event(event, connection_id)
+        if not forwarding_events:
+            return
+        # The SDK can suppress close while it replaces a socket. Our subscription
+        # check and cached quotes belong to the original connection only.
+        if event == "open":
+            opened.add(connection_id)
+        if event in ("close", "reconnect") and not interrupted.done():
+            interrupted.set_result(event)
+        _transport_event(event, connection_id)
+
+    def check_connection() -> None:
+        if interrupted.done():
+            if interrupted.result() == "reconnect":
+                raise ConnectionError("WebSocket reconnect requires a new collection")
+            raise ConnectionError("WebSocket closed during collection")
 
     try:
         _transport_event("connect_requested", "-")
@@ -372,14 +387,18 @@ async def collect_stream(
             _transport_event("connect_failed", "-")
             raise ConnectionError("WebSocket connection could not be established")
 
-        if hasattr(connection, "on_connection"):
-            for socket in connection.connections:
+        # SDK 14 and 15 replay open on registration for each already-open socket.
+        # A listing alone cannot tell us about a later close or replacement.
+        sockets = tuple(getattr(connection, "connections", None) or ())
+        listen = getattr(connection, "on_connection", None)
+        if callable(listen):
+            for socket in sockets:
                 for event in ("open", "ping", "pong", "reconnect", "error", "close"):
-                    callback = partial(report_event, event, socket.id)
-                    connection.on_connection(event, callback, socket)
-                connection.on_connection("close", terminal_close.set, socket)
-        else:
+                    listen(event, partial(report_event, event, socket.id), socket)
+        check_connection()
+        if not sockets or any(socket.id not in opened for socket in sockets):
             _transport_event("callbacks_unavailable", "-")
+            raise ConnectionError("WebSocket connection events unavailable")
 
         async def subscribe() -> None:
             expected = set()
@@ -389,7 +408,7 @@ async def collect_stream(
                     (connection.book_ticker, "bookTicker", state.on_book),
                     (connection.reference_price, "referencePrice", state.on_reference),
                 ):
-                    if terminal_close.is_set():
+                    if interrupted.done():
                         return
                     stream = await request(symbol=symbol)
                     stream.on("message", partial(callback, expected_symbol=instrument.symbol))
@@ -398,7 +417,7 @@ async def collect_stream(
                     await asyncio.sleep(subscription_delay_seconds)
 
             # SDK handles confirm local registration only. Ask the server once.
-            if terminal_close.is_set():
+            if interrupted.done():
                 return
             error = "WebSocket subscription confirmation failed"
             try:
@@ -418,17 +437,14 @@ async def collect_stream(
             ):
                 raise ConnectionError(error)
 
-        # A terminal close can arrive during pacing or while awaiting the listing.
+        # An interruption can arrive during pacing or while awaiting the listing.
         startup = asyncio.create_task(subscribe())
-        closed = asyncio.create_task(terminal_close.wait())
         try:
-            await asyncio.wait((startup, closed), return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait((startup, interrupted), return_when=asyncio.FIRST_COMPLETED)
         finally:
             startup.cancel()
-            closed.cancel()
-            await asyncio.gather(startup, closed, return_exceptions=True)
-        if terminal_close.is_set():
-            raise ConnectionError("WebSocket closed during collection")
+            await asyncio.gather(startup, return_exceptions=True)
+        check_connection()
         try:
             startup.result()
         except Exception:
@@ -437,7 +453,6 @@ async def collect_stream(
 
         print(f"subscribed instruments={len(instruments)} streams={len(handles)}", flush=True)
 
-        loop = asyncio.get_running_loop()
         deadline = None if duration_seconds <= 0 else loop.time() + duration_seconds
 
         while True:
@@ -447,13 +462,9 @@ async def collect_stream(
                 if remaining <= 0:
                     break
                 timeout = min(timeout, remaining)
-            if not terminal_close.is_set():
-                try:
-                    await asyncio.wait_for(terminal_close.wait(), timeout=timeout)
-                except TimeoutError:
-                    pass
-            if terminal_close.is_set():
-                raise ConnectionError("WebSocket closed during collection")
+            # asyncio.wait leaves the same interruption signal pending after a timeout.
+            await asyncio.wait((interrupted,), timeout=timeout)
+            check_connection()
             state.report_quality()
             observations = state.observations(instruments)
             append_snapshot_csv(observations, csv_path)

@@ -59,7 +59,7 @@
 - `tests/test_fomc_provenance.py` 覆盖晚到修订在可用边界前后的可见性、精确版本段落回链、转载来源家族和损坏输入的降级。
 - `tests/test_streaming.py::test_flat_quotes_and_silent_streams_replay_with_distinct_freshness` 将价格固定，分别停止注入盘口与参考价消息。经过 CSV、Parquet 和快照读取，两路健康状态依次为健康/健康、陈旧/健康、陈旧/陈旧。
 - 最后一项模拟消息停止，可验证报价年龄的降级。将静默归因于传输断开仍需独立的连接生命周期记录；仅凭报价年龄无法确认断开原因。既有试跑仍保留这一限制。
-- 采集器将 SDK 的连接事件写入标准输出，每条带 UTC 观察时间和连接 ID。可观察打开、心跳、重连、错误和关闭；本地主动清理前另记 `cleanup_requested`。SDK 报告终止关闭时停止写入，新鲜度仍由两路行情各自的接收时间计算。SDK 缺少回调接口时记录 `callbacks_unavailable`。
+- 采集器将 SDK 的连接事件写入标准输出，每条带 UTC 观察时间和连接 ID。可观察打开、心跳、重连、错误和关闭；本地主动清理前另记 `cleanup_requested`。SDK 缺少连接回调、没有可用连接或注册监听时没有报告打开，采集器记录 `callbacks_unavailable` 并停止。SDK 报告关闭或重连时立即停止本次采样，防止替换期间继续写入旧连接的报价。另启采集须重新确认订阅并接收两路消息。单条报文错误仍单独记录。详见[采集边界](../research/002-websocket-collection.md)。
 - 回环 WebSocket 集成测试使用真实 SDK 完成握手、两路订阅和心跳，分别验证对端关闭和本地主动清理时的事件顺序。交易所现场的传输证据须来自实际启用此版本后的日志。
 
 ## 2026-12-03 SPYBUSDT 现场核验

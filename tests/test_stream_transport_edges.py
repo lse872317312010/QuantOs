@@ -36,7 +36,7 @@ def test_proxy_ports_and_ipv6_literals(monkeypatch, origin, host, port):
 
 @pytest.mark.parametrize("scenario", [
     "confirmed", "rejected", "duplicate", "malformed", "list_error", "silent",
-    "closed_after_book", "closed_during_list",
+    "closed_after_book", "closed_during_list", "reconnect_after_book", "reconnect_during_list",
 ])
 def test_sdk_requires_exact_server_subscriptions(scenario, monkeypatch, tmp_path, capsys):
     from binance_common import websocket
@@ -50,6 +50,12 @@ def test_sdk_requires_exact_server_subscriptions(scenario, monkeypatch, tmp_path
     controls = []
     book, reference = "spybusdt@bookTicker", "spybusdt@referencePrice"
 
+    async def interrupt(ws):
+        if scenario.startswith("reconnect"):
+            await ws.send_json({"event": {"e": "serverShutdown"}})
+        else:
+            await ws.close()
+
     async def serve(request):
         ws = web.WebSocketResponse()
         await ws.prepare(request)
@@ -59,8 +65,8 @@ def test_sdk_requires_exact_server_subscriptions(scenario, monkeypatch, tmp_path
             request_id = data.pop("id")
             controls.append(data)
             if data["method"] == "LIST_SUBSCRIPTIONS":
-                if scenario == "closed_during_list":
-                    await ws.close()
+                if scenario.endswith("_during_list"):
+                    await interrupt(ws)
                 elif scenario == "list_error":
                     await ws.send_json({"id": request_id, "error": {"msg": "private-test-detail"}})
                 elif scenario != "silent":
@@ -74,8 +80,8 @@ def test_sdk_requires_exact_server_subscriptions(scenario, monkeypatch, tmp_path
                 continue
             active.extend(data["params"])
             await ws.send_json({"id": request_id, "result": None})
-            if scenario == "closed_after_book":
-                await ws.close()
+            if scenario.endswith("_after_book"):
+                await interrupt(ws)
             elif scenario == "confirmed" and reference in active:
                 # The route is subscribed but neither payload belongs to it.
                 await ws.send_json({"stream": book, "data": {
@@ -94,22 +100,24 @@ def test_sdk_requires_exact_server_subscriptions(scenario, monkeypatch, tmp_path
             monkeypatch.setenv("STREAM_URL", url)
             call = streaming.collect_stream(
                 csv_path=str(output), duration_seconds=0.05, sample_seconds=0.05,
-                subscription_delay_seconds=30 if scenario == "closed_after_book" else 0.25,
+                subscription_delay_seconds=30 if scenario.endswith("_after_book") else 0.25,
             )
             async with asyncio.timeout(5):
                 if scenario == "confirmed":
                     await call
                 else:
-                    reason = (
-                        "closed during collection" if scenario.startswith("closed") else "subscription"
-                    )
+                    reason = "subscription"
+                    if scenario.startswith("closed"):
+                        reason = "closed during collection"
+                    elif scenario.startswith("reconnect"):
+                        reason = "reconnect"
                     with pytest.raises(ConnectionError, match=reason) as failure:
                         await call
                     assert "private-test" not in str(failure.value)
 
     asyncio.run(run())
     expected = [{"method": "SUBSCRIBE", "params": [book]}]
-    if scenario != "closed_after_book":
+    if not scenario.endswith("_after_book"):
         expected.extend([
             {"method": "SUBSCRIBE", "params": [reference]}, {"method": "LIST_SUBSCRIPTIONS"},
         ])
@@ -119,7 +127,7 @@ def test_sdk_requires_exact_server_subscriptions(scenario, monkeypatch, tmp_path
     assert not any("private-test" in line for line in lines)
     assert sum(line.startswith("ws_event=cleanup_requested ") for line in lines) == 1
     failed = any(line.startswith("ws_event=subscription_failed ") for line in lines)
-    assert failed == (scenario != "confirmed" and not scenario.startswith("closed"))
+    assert failed == (scenario != "confirmed" and not scenario.startswith(("closed", "reconnect")))
     if scenario == "confirmed":
         assert lines.count("subscribed instruments=1 streams=2") == 1
         quality, = [
@@ -180,3 +188,37 @@ def test_confirmed_pairs_stay_separate_and_stop_at_the_deadline(tmp_path, monkey
         rows = list(csv.DictReader(csv_file))
     assert [(r["symbol"], int(r["book_update_id"]), float(r["bid"]), float(r["reference_price"]))
             for r in rows] == [("SPYBUSDT", 1, 10.0, 11.0), ("ABCBUSDT", 2, 20.0, 21.0)]
+
+
+@pytest.mark.parametrize("mode", ["no_callbacks", "no_sockets", "no_open"])
+def test_subscription_list_cannot_replace_lifecycle_events(mode, tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    instrument = BStockInstrument("SPYBUSDT", "SPYB", "USDT", "TRADING", 2)
+    monkeypatch.setattr(streaming, "discover_bstocks", lambda **_: [instrument])
+    route = SimpleNamespace(on=Mock())
+    connection = SimpleNamespace(
+        connections=[] if mode == "no_sockets" else [SimpleNamespace(id="test")],
+        book_ticker=AsyncMock(return_value=route),
+        reference_price=AsyncMock(return_value=route),
+        list_subscribe=AsyncMock(return_value={
+            "result": ["spybusdt@bookTicker", "spybusdt@referencePrice"],
+        }),
+    )
+    if mode != "no_callbacks":
+        connection.on_connection = Mock()
+    streams = SimpleNamespace(
+        create_connection=AsyncMock(return_value=connection), close_connection=AsyncMock(),
+    )
+    monkeypatch.setattr(streaming, "Spot", lambda **_: SimpleNamespace(websocket_streams=streams))
+    output = tmp_path / "unmonitored.csv"
+    with pytest.raises(ConnectionError, match="connection events"):
+        asyncio.run(streaming.collect_stream(
+            csv_path=str(output), duration_seconds=0.05, subscription_delay_seconds=0.25,
+        ))
+    streams.close_connection.assert_awaited_once_with(close_session=True)
+    lines = capsys.readouterr().out.splitlines()
+    assert any(line.startswith("ws_event=callbacks_unavailable ") for line in lines)
+    assert not any(line.startswith(("subscribed ", "sample=")) for line in lines)
+    assert not output.exists()
