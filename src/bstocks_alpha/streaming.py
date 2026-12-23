@@ -10,7 +10,7 @@ import os
 import time
 from collections import Counter
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Any
 from urllib.parse import urlsplit
@@ -29,6 +29,7 @@ from .universe import BStockInstrument, discover_bstocks
 
 MAX_STREAMS_PER_CONNECTION = 1024
 DEFAULT_SUBSCRIPTION_DELAY_SECONDS = 0.30
+EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,12 +48,22 @@ class _ReferenceState:
 
 
 def _sequence(value: Any) -> int:
-    """Parse a nonnegative integer without rounding or truncating a key."""
+    """Only store keys that survive the signed BIGINT capture and research paths."""
     if isinstance(value, str) and value.isascii() and value.isdecimal():
-        return int(value)
-    if type(value) is int and value >= 0:
+        value = int(value)
+    if type(value) is int and 0 <= value < 2**63:
         return value
     raise ValueError("invalid sequence key")
+
+
+def _record_receipt(clocks: dict[str, int], symbol: str, received: int) -> bool:
+    """Track local time even for rejected payloads, separately from quote freshness."""
+    if type(received) is not int or not 0 <= received < 2**63:
+        raise ValueError("invalid receipt time")
+    if received < clocks.get(symbol, 0):
+        return False
+    clocks[symbol] = received
+    return True
 
 
 def _price(value: Any) -> float:
@@ -70,6 +81,9 @@ class LiveBasisState:
     def __init__(self) -> None:
         self._books: dict[str, _BookState] = {}
         self._references: dict[str, _ReferenceState] = {}
+        self._book_clocks: dict[str, int] = {}
+        self._reference_clocks: dict[str, int] = {}
+        self._last_sample: dict[str, datetime] = {}
         self._book_counts: Counter[str] = Counter()
         self._reference_counts: Counter[str] = Counter()
 
@@ -85,11 +99,14 @@ class LiveBasisState:
         symbol = getattr(data, "s", None)
         bid = getattr(data, "b", None)
         ask = getattr(data, "a", None)
-        if not isinstance(symbol, str) or not symbol.strip() or bid is None or ask is None:
+        if not isinstance(symbol, str) or not symbol.strip():
             return "missing_field"
         key = symbol.upper()
         update_id = getattr(data, "u", None)
         try:
+            in_order = _record_receipt(self._book_clocks, key, received)
+            if bid is None or ask is None:
+                return "missing_field"
             bid, ask = _price(bid), _price(ask)
             if update_id is not None:
                 update_id = _sequence(update_id)
@@ -97,18 +114,17 @@ class LiveBasisState:
             return "invalid_value"
         if ask < bid:
             return "invalid_value"
+        if not in_order:
+            return "clock_rollback"
 
         previous = self._books.get(key)
-        if previous is not None:
-            if received < previous.received_timestamp_ms:
-                return "clock_rollback"
-            if previous.update_id is not None:
-                if update_id is None:
-                    return "missing_update_id"
-                if update_id < previous.update_id:
-                    return "out_of_order"
-                if update_id == previous.update_id:
-                    return "duplicate" if (bid, ask) == (previous.bid, previous.ask) else "conflict"
+        if previous is not None and previous.update_id is not None:
+            if update_id is None:
+                return "missing_update_id"
+            if update_id < previous.update_id:
+                return "out_of_order"
+            if update_id == previous.update_id:
+                return "duplicate" if (bid, ask) == (previous.bid, previous.ask) else "conflict"
         self._books[key] = _BookState(bid, ask, update_id, received)
         return "accepted"
 
@@ -120,19 +136,22 @@ class LiveBasisState:
         symbol = getattr(data, "s", None)
         price = getattr(data, "r", None)
         valid_at = getattr(data, "t", None)
-        if not isinstance(symbol, str) or not symbol.strip() or price is None or valid_at is None:
+        if not isinstance(symbol, str) or not symbol.strip():
             return "missing_field"
         key = symbol.upper()
         try:
+            in_order = _record_receipt(self._reference_clocks, key, received)
+            if price is None or valid_at is None:
+                return "missing_field"
             price, valid_at = _price(price), _sequence(valid_at)
         except (ValueError, TypeError, OverflowError):
             return "invalid_value"
         if valid_at > received:
             return "future_timestamp"
+        if not in_order:
+            return "clock_rollback"
         previous = self._references.get(key)
         if previous is not None:
-            if received < previous.received_timestamp_ms:
-                return "clock_rollback"
             if valid_at < previous.valid_timestamp_ms:
                 return "out_of_order"
             if valid_at == previous.valid_timestamp_ms:
@@ -163,15 +182,24 @@ class LiveBasisState:
         if sampled_at.utcoffset() is None:
             raise ValueError("sample time must be timezone-aware")
         sampled_at = sampled_at.astimezone(UTC)
-        observed_timestamp_ms = int(sampled_at.timestamp() * 1000)
+        observed_timestamp_ms = (sampled_at - EPOCH) // timedelta(milliseconds=1)
         observations: list[BasisObservation] = []
 
         for instrument in instruments:
-            book = self._books.get(instrument.symbol)
-            reference = self._references.get(instrument.symbol)
-            if book is None or reference is None:
+            key = instrument.symbol
+            if observed_timestamp_ms < max(
+                self._book_clocks.get(key, 0), self._reference_clocks.get(key, 0)
+            ):
                 continue
-            if max(book.received_timestamp_ms, reference.received_timestamp_ms) > observed_timestamp_ms:
+            if sampled_at < self._last_sample.get(key, sampled_at):
+                continue
+            # Even a missing side cannot arrive retroactively after a sample attempt.
+            # Advance both clock floors without touching the accepted quote times.
+            self._book_clocks[key] = self._reference_clocks[key] = observed_timestamp_ms
+            self._last_sample[key] = sampled_at
+            book = self._books.get(key)
+            reference = self._references.get(key)
+            if book is None or reference is None:
                 continue
 
             try:
@@ -260,11 +288,11 @@ async def collect_stream(
             quote_asset=quote_asset,
             symbols=requested,
         )
+        instruments = _select_instruments(instruments, requested)
     except Exception as exc:
         print(f"discovery_failed observed_at_utc={datetime.now(UTC).isoformat()} "
               f"error_type={type(exc).__name__}", flush=True)
         raise
-    instruments = _select_instruments(instruments, requested)
     stream_count = len(instruments) * 2
     if stream_count > MAX_STREAMS_PER_CONNECTION:
         raise ValueError(
