@@ -8,6 +8,8 @@ import numpy as np
 import polars as pl
 from scipy.stats import false_discovery_control, ttest_1samp
 
+from .validation import reject_ambiguous_exits
+
 GROUP_KEYS = ("horizon_s", "market_session", "preferred_side")
 
 
@@ -39,6 +41,7 @@ def threshold_stability_report(
     missing = sorted(required - set(outcomes.columns))
     if missing:
         raise ValueError(f"Threshold report missing required columns: {missing}")
+    reject_ambiguous_exits(outcomes.columns)
 
     daily_frames: list[pl.DataFrame] = []
     for threshold in thresholds:

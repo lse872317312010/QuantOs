@@ -210,3 +210,88 @@ def test_forward_outcomes_matches_only_same_symbol_with_shuffled_input():
         unmatched = result.filter(pl.col("observed_timestamp_ms") != t0)
         assert unmatched["_future_timestamp_ms"].null_count() == 2
         assert unmatched["forward_trade_return_bps"].null_count() == 2
+
+
+def test_retained_exit_cannot_move_a_midnight_label_into_training(tmp_path):
+    midnight = datetime(2026, 11, 2, tzinfo=NY)
+    raw = pl.DataFrame([
+        raw_row(midnight - timedelta(hours=26)),
+        raw_row(midnight - timedelta(hours=26) + timedelta(seconds=1)),
+        raw_row(midnight - timedelta(milliseconds=1500)),
+        raw_row(midnight - timedelta(milliseconds=500), book_age_ms=3000, bid=95.0),
+        raw_row(midnight, bid=102.0, ask=103.0),
+        raw_row(midnight + timedelta(seconds=1)),
+    ]).with_columns(desk_right=pl.lit("synthetic"), _future_note=pl.lit("keep"))
+    config = {"horizons_s": (1,), "max_match_lag_ms": 500}
+    prior = forward_outcomes(prepare_signals(raw), **config)
+    assert prior["_future_timestamp_ms"][2] == epoch_ms(midnight) - 500
+
+    source, target = tmp_path / "input.csv", tmp_path / "analysis"
+    raw.write_csv(source)
+    options = dict(
+        **config, max_event_age_ms=500, thresholds_bps=(5.0,),
+        walk_forward_train_dates=2, walk_forward_test_dates=1, walk_forward_purge_dates=0,
+    )
+    analyze_file(source, target, **options)
+    # Excluding the stale quote selects the first quote on the TEST date.
+    current = pl.read_parquet(target / "forward_outcomes.parquet").row(2, named=True)
+    assert current["_future_timestamp_ms"] == epoch_ms(midnight)
+    assert current["forward_match_lag_ms"] == 500
+    assert current["forward_trade_return_bps"] == pytest.approx(200.0)
+    assert current["sample"] == "PURGED"
+    assert current["desk_right"] == "synthetic" and current["_future_note"] == "keep"
+    fold = pl.read_csv(target / "walk_forward_folds.csv").row(0, named=True)
+    assert fold["fold_purged_train_labels"] == 1
+    assert fold["train_matched_trades"] == 1
+
+    # A single old column used to win the name collision with the new joined clock.
+    before = {path.name: path.read_bytes() for path in target.iterdir()}
+    raw.with_columns(prior["_future_timestamp_ms"]).write_csv(source)
+    with pytest.raises(ValueError, match="_future_timestamp_ms"):
+        analyze_file(source, target, **options)
+    assert {path.name: path.read_bytes() for path in target.iterdir()} == before
+    with pytest.raises(ValueError, match="_future_timestamp_ms"):
+        forward_outcomes(prior.filter(pl.col("event_age_ms") <= 500), **config)
+
+
+def test_prepared_rows_cannot_override_the_matched_quote_or_retain_old_labels():
+    start = datetime(2026, 9, 30, 10, 0, tzinfo=NY)
+    signals = prepare_signals(pl.DataFrame([
+        raw_row(start),
+        raw_row(start + timedelta(seconds=1), bid=101.0, ask=102.0),
+    ]))
+    # At the same matched exit, a stale bid of 95 would flip +100 bps to -500 bps.
+    control = forward_outcomes(signals, horizons_s=(1,))
+    assert control["forward_trade_return_bps"][0] == pytest.approx(100.0)
+    for name in (
+        "_future_bid", "_future_ask", "_future_mid", "_future_basis_bps",
+        "_future_bid_right", "_future_ask_right", "_future_mid_right",
+        "_future_basis_bps_right", "_future_timestamp_ms_right",
+        "_target_timestamp_ms", "horizon_s", "forward_match_lag_ms",
+        "forward_mid_return_bps", "basis_convergence_bps", "forward_trade_return_bps",
+        "net_forward_trade_return_bps", "borrow_cost_bps", "total_cost_bps",
+        "round_trip_fee_bps", "round_trip_slippage_bps", "sample",
+    ):
+        with pytest.raises(ValueError, match=name):
+            forward_outcomes(signals.with_columns(pl.lit(95.0).alias(name)), horizons_s=(1,))
+    with pytest.raises(ValueError, match="net_forward_trade_return_bps"):
+        forward_outcomes(signals.head(0).with_columns(net_forward_trade_return_bps=pl.lit(None)))
+
+
+def test_summary_rejects_saved_quote_collisions_even_when_exit_time_is_correct(tmp_path):
+    start = datetime(2026, 9, 30, 10, 0, tzinfo=NY)
+    signals = prepare_signals(pl.DataFrame([
+        raw_row(start),
+        raw_row(start + timedelta(seconds=1), bid=101.0, ask=102.0),
+    ]))
+    clean = forward_outcomes(signals, horizons_s=(1,))
+    # The old join dropped the input price, leaving only the suffixed matched price.
+    artifact = tmp_path / "old.parquet"
+    clean.with_columns(
+        _future_bid_right=pl.Series([101.0, None]),
+        forward_trade_return_bps=pl.Series([-500.0, None]),
+    ).write_parquet(artifact)
+    restored = pl.read_parquet(artifact)
+    assert restored["_future_timestamp_ms"].to_list() == clean["_future_timestamp_ms"].to_list()
+    with pytest.raises(ValueError, match="_future_bid_right"):
+        summarize_forward_outcomes(restored)

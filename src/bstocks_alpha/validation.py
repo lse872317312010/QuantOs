@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date
 from math import floor, isfinite
@@ -9,6 +10,24 @@ from math import floor, isfinite
 import polars as pl
 
 MATCHED_EXIT_MS = "_future_timestamp_ms"
+QUOTE_VALUES = ("bid", "ask", "mid", "basis_bps")
+FUTURE_PRICE_FIELDS = tuple(f"_future_{name}" for name in QUOTE_VALUES)
+_EXIT_COLLISIONS = frozenset(f"{name}_right" for name in (MATCHED_EXIT_MS, *FUTURE_PRICE_FIELDS))
+OUTCOME_LABELS = (
+    "forward_trade_return_bps", "net_forward_trade_return_bps",
+    "forward_mid_return_bps", "basis_convergence_bps",
+)
+
+
+def reject_ambiguous_exits(columns: Iterable[str]) -> None:
+    """Reject old Polars joins that may have priced or timed labels from the left row."""
+    # The unsuffixed prices were dropped after computing returns. Neither a
+    # missing price nor a consistent lag proves that the right match was used.
+    conflicts = sorted(_EXIT_COLLISIONS.intersection(columns))
+    if conflicts:
+        raise ValueError(
+            f"Ambiguous exit columns: {conflicts}. Rebuild labels from the original observations"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +98,7 @@ def _matched_holding_ms(outcomes: pl.DataFrame) -> pl.Expr:
 
 def apply_cost_model(outcomes: pl.DataFrame, model: CostModel) -> pl.DataFrame:
     """Subtract taker fees, additional slippage and prorated short borrow from gross return."""
+    reject_ambiguous_exits(outcomes.columns)
     round_trip_fee_bps = 2.0 * model.taker_fee_bps_per_side
     round_trip_slippage_bps = 2.0 * model.slippage_bps_per_side
 
@@ -119,15 +139,13 @@ def purge_overlapping_labels(
     tagged: pl.DataFrame, *, train_before: str, test_through: str,
 ) -> pl.DataFrame:
     """Keep the matched exit inside its window, retaining excluded rows for audit."""
-    returns = [
-        name for name in ("forward_trade_return_bps", "net_forward_trade_return_bps")
-        if name in tagged.columns
-    ]
-    if not returns:
+    labels = [name for name in OUTCOME_LABELS if name in tagged.columns]
+    if not labels:
         return tagged  # Plain date partitions have no outcome labels.
+    reject_ambiguous_exits(tagged.columns)
     if MATCHED_EXIT_MS not in tagged.columns:
         raise ValueError(f"Missing {MATCHED_EXIT_MS}: rebuild labels from the original observations")
-    scored = pl.any_horizontal(pl.col(name).is_not_null() for name in returns)
+    scored = pl.any_horizontal(pl.col(name).is_not_null() for name in labels)
     if tagged.select((scored & pl.col(MATCHED_EXIT_MS).is_null()).any()).item():
         raise ValueError(f"A scored return is missing its observed exit ({MATCHED_EXIT_MS})")
 
@@ -159,6 +177,8 @@ def chronological_holdout(
 
     dates = sorted(outcomes["market_date"].drop_nulls().unique().to_list())
     if len(dates) < 2:
+        if any(name in outcomes.columns for name in OUTCOME_LABELS):
+            reject_ambiguous_exits(outcomes.columns)
         return HoldoutSplit(
             frame=outcomes.with_columns(pl.lit("UNSPLIT").alias("sample")),
             cutoff_date=None,
@@ -194,6 +214,7 @@ def summarize_holdout(outcomes: pl.DataFrame) -> pl.DataFrame:
     missing = sorted(required - set(outcomes.columns))
     if missing:
         raise ValueError(f"Holdout summary missing required columns: {missing}")
+    reject_ambiguous_exits(outcomes.columns)
 
     return (
         outcomes.filter(pl.col("sample") != "PURGED").group_by(

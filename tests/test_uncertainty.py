@@ -40,6 +40,14 @@ def test_daily_summary_collapses_intraday_rows_to_one_date_cluster() -> None:
     assert first["daily_mean_net_bps"] == pytest.approx(20.0)
 
 
+def test_daily_summary_rejects_saved_exit_collisions_before_aggregation() -> None:
+    frame = pl.DataFrame([outcome("2026-09-28", 10.0), outcome("2026-09-28", 30.0)])
+    extended = frame.with_columns(bid_right=pl.lit(101.0))
+    assert daily_net_summary(extended).equals(daily_net_summary(frame))
+    with pytest.raises(ValueError, match="_future_bid_right"):
+        daily_net_summary(extended.with_columns(_future_bid_right=pl.lit(99.0)))
+
+
 def test_date_cluster_bootstrap_constant_days_has_exact_interval() -> None:
     frame = pl.DataFrame(
         [outcome(f"2026-09-{day:02d}", 5.0) for day in range(20, 25)]

@@ -61,6 +61,18 @@ def test_threshold_report_requires_enough_independent_train_dates() -> None:
     assert result["stable_train_candidate"].to_list() == [False, False]
 
 
+def test_threshold_screen_rejects_ambiguous_exits_even_for_stable_training_rows() -> None:
+    frame = pl.DataFrame([
+        outcome("TRAIN", f"2026-09-{day:02d}", 30.0, 5.0 + day) for day in range(1, 7)
+    ])
+    thresholds = (5.0, 10.0)
+    clean = threshold_stability_report(frame, thresholds_bps=thresholds)
+    assert clean["stable_train_candidate"].to_list() == [True, True]
+    ambiguous = frame.with_columns(_future_bid_right=pl.lit(99.0))
+    with pytest.raises(ValueError, match="_future_bid_right"):
+        threshold_stability_report(ambiguous, thresholds_bps=thresholds)
+
+
 def test_threshold_report_rejects_invalid_thresholds() -> None:
     frame = pl.DataFrame(
         [outcome("TRAIN", "2026-09-01", 20.0, 10.0)]

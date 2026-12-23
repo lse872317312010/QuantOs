@@ -17,17 +17,20 @@ from .promotion import research_promotion_gate
 from .robustness import threshold_stability_report
 from .uncertainty import daily_net_summary, date_cluster_bootstrap
 from .validation import (
+    FUTURE_PRICE_FIELDS,
     MATCHED_EXIT_MS,
+    OUTCOME_LABELS,
+    QUOTE_VALUES,
     CostModel,
     apply_cost_model,
     chronological_holdout,
+    reject_ambiguous_exits,
     summarize_holdout,
 )
 from .walkforward import summarize_walk_forward, walk_forward_threshold_report
 
 NY = ZoneInfo("America/New_York")
 MAX_MS = 2**63 - 1
-QUOTE_VALUES = ("bid", "ask", "mid", "basis_bps")
 EDGE_VALUES = ("long_convergence_bps", "short_convergence_bps", "gross_convergence_edge_bps")
 MARKET_VALUES = (*QUOTE_VALUES, *EDGE_VALUES)
 PAIR_CLOCKS = (
@@ -42,6 +45,22 @@ REQUIRED_COLUMNS = {
     "reference_receive_age_ms",
     "reference_lag_ms",
 }
+OUTCOME_COLUMNS = {
+    MATCHED_EXIT_MS, *FUTURE_PRICE_FIELDS, "_target_timestamp_ms", "horizon_s",
+    "forward_match_lag_ms", *OUTCOME_LABELS, "round_trip_fee_bps",
+    "round_trip_slippage_bps", "borrow_cost_bps", "total_cost_bps", "sample",
+}
+
+
+def _reject_outcome_columns(frame: pl.DataFrame) -> None:
+    # Polars suffixes the joined column on collision. An old exit on the left
+    # would then date a new return, or an old price could replace the matched one.
+    reject_ambiguous_exits(frame.columns)
+    conflicts = sorted(OUTCOME_COLUMNS.intersection(frame.columns))
+    if conflicts:
+        raise ValueError(
+            f"Unexpected outcome columns {conflicts}. Rebuild labels from the original observations"
+        )
 
 
 def _require_columns(frame: pl.DataFrame, required: set[str] = REQUIRED_COLUMNS) -> None:
@@ -192,6 +211,7 @@ def _capture_matches(observed: pl.Expr) -> pl.Expr:
 
 def _verified_samples(frame: pl.DataFrame) -> pl.DataFrame:
     """Keep only pairs known at sampling, before choosing entries or exits."""
+    _reject_outcome_columns(frame)
     _require_columns(frame)
     clocks = {name: _whole_ms(name) for name in PAIR_CLOCKS if name in frame.columns}
     observed = clocks["observed_timestamp_ms"]
@@ -303,6 +323,7 @@ def forward_outcomes(
         raise ValueError("max_match_lag_ms must be a non-negative Int64 integer")
     horizons_s = tuple(map(int, horizons_s))
     max_match_lag_ms = int(max_match_lag_ms)
+    _reject_outcome_columns(signals)
     if signals.is_empty():
         return signals.with_columns(
             pl.lit(None, dtype=pl.Int64).alias("horizon_s"),
@@ -382,13 +403,7 @@ def forward_outcomes(
                 pl.when(pl.col(name).is_finite()).then(pl.col(name)).otherwise(None).alias(name)
                 for name in ("forward_trade_return_bps", "forward_mid_return_bps", "basis_convergence_bps")
             )
-            .drop(
-                "_target_timestamp_ms",
-                "_future_bid",
-                "_future_ask",
-                "_future_mid",
-                "_future_basis_bps",
-            )
+            .drop("_target_timestamp_ms", *FUTURE_PRICE_FIELDS)
         )
         outcomes.append(joined)
 
@@ -399,6 +414,7 @@ def forward_outcomes(
 
 def summarize_forward_outcomes(outcomes: pl.DataFrame) -> pl.DataFrame:
     """Aggregate forward executable returns by horizon, session, freshness, edge and side."""
+    reject_ambiguous_exits(outcomes.columns)
     if outcomes.is_empty():
         return pl.DataFrame()
 
