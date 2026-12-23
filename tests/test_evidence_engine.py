@@ -1,5 +1,6 @@
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 import pytest
 
@@ -16,6 +17,7 @@ from quantos.evidence import (
     TopOfBookLiquidityEvidenceProvider,
     ZScoreAnomalyEvidenceProvider,
 )
+from quantos.risk import LiquidityRiskProvider
 
 NOW = datetime(2026, 10, 4, tzinfo=UTC)
 
@@ -125,3 +127,120 @@ def test_anomaly_and_regime_providers_add_independent_domains() -> None:
     }
     regimes = [item for item in batch.evidence if item.domain is EvidenceDomain.REGIME]
     assert regimes[0].metadata["regime"] == "HIGH"
+
+
+def numeric_batch(required=(), *, min_abs_z=2.0, **overrides):
+    values = {
+        "book_bid": 100.0, "book_ask": 100.2, "basis": 3.0,
+        "mean": 0.0, "std": 1.0, "vol": 20.0, **overrides,
+    }
+    snap = replace(snapshot(), values=values)
+    return EvidenceEngine(
+        (
+            TopOfBookLiquidityEvidenceProvider(source="book"),
+            ZScoreAnomalyEvidenceProvider("basis", min_abs_z=min_abs_z, source="anomaly"),
+            ScalarRegimeEvidenceProvider(
+                "vol", low_threshold=10, high_threshold=30, source="regime"
+            ),
+        ),
+        required_providers=required,
+    ).collect(
+        instrument=snap.instrument_id,
+        as_of=NOW,
+        context={
+            "snapshot": snap,
+            "baselines": {"basis": {"mean": values["mean"], "std": values["std"]}},
+            "metrics": {"vol": values["vol"]},
+        },
+    )
+
+
+@pytest.mark.parametrize("required", [False, True])
+@pytest.mark.parametrize(("provider", "overrides"), [
+    ("book", {"book_bid": float("nan")}),
+    ("book", {"book_ask": Decimal("1e500")}),
+    ("book", {"book_bid": True}),
+    ("book", {"book_bid": 1e308, "book_ask": 1.5e308}),
+    ("anomaly", {"basis": Decimal("NaN")}),
+    ("anomaly", {"mean": float("-inf")}),
+    ("anomaly", {"std": float("inf")}),
+    ("anomaly", {"std": False}),
+    ("anomaly", {"basis": 1e308, "mean": -1e308, "std": 1e308}),
+    ("anomaly", {"std": 5e-324}),
+    ("regime", {"vol": float("nan")}),
+    ("regime", {"vol": True}),
+    ("regime", {"vol": Decimal("Infinity")}),
+    ("regime", {"vol": "private malformed text"}),
+])
+def test_unusable_measurement_is_an_isolated_provider_failure(provider, overrides, required):
+    batch = numeric_batch((provider,) if required else (), **overrides)
+    assert {item.source for item in batch.evidence} == {"book", "anomaly", "regime"} - {provider}
+    failure, = batch.failures
+    assert (failure.provider, failure.required) == (provider, required)
+    assert "finite" in failure.error
+    assert "private malformed text" not in failure.error
+    if provider == "book":
+        risk = LiquidityRiskProvider().assess(
+            instrument=batch.instrument, as_of=NOW, evidence=batch.evidence, context={}
+        )
+        assert risk.blockers == ("liquidity evidence unavailable",)
+
+
+@pytest.mark.parametrize(
+    "bad", [True, float("nan"), float("inf"), Decimal("NaN"), 10**400],
+    ids=["flag", "nan", "infinity", "decimal-nan", "out-of-range"],
+)
+def test_unusable_numeric_settings_are_rejected_before_collection(bad):
+    with pytest.raises(ValueError):
+        ZScoreAnomalyEvidenceProvider("basis", min_abs_z=bad)
+    with pytest.raises(ValueError):
+        ScalarRegimeEvidenceProvider("vol", low_threshold=bad, high_threshold=2.0)
+    with pytest.raises(ValueError):
+        ScalarRegimeEvidenceProvider("vol", low_threshold=0.0, high_threshold=bad)
+
+
+@pytest.mark.parametrize("std", [None, 0, -1])
+def test_missing_quotes_and_absent_or_nonpositive_scale_still_yield_no_claim(std):
+    batch = numeric_batch(book_bid=None, std=std)
+    assert [item.source for item in batch.evidence] == ["regime"]
+    assert not batch.failures
+
+
+def test_finite_decimal_inputs_keep_prices_thresholds_and_confidence():
+    batch = numeric_batch(book_bid=Decimal(100), book_ask="100.2", basis=Decimal(2), vol=30)
+    assert not batch.failures
+    claims = {item.source: item for item in batch.evidence}
+    assert claims["book"].metadata["spread_bps"] == pytest.approx(0.2 / 100.1 * 10_000)
+    assert claims["anomaly"].metadata["zscore"] == 2.0
+    assert claims["anomaly"].confidence == 0.5
+    assert claims["regime"].metadata["regime"] == "NORMAL"
+    assert all(item.directional_score == 0.0 for item in batch.evidence)
+
+
+@pytest.mark.parametrize(("value", "threshold", "confidence"), [
+    (1e308, 1e308, 0.5),
+    (-1.5e308, 1e308, 0.75),
+    (1e308, 5e-324, 1.0),
+    (-3, Decimal(2), 0.75),
+])
+def test_finite_anomaly_confidence_scales_without_overflow(value, threshold, confidence):
+    batch = numeric_batch(basis=value, min_abs_z=threshold)
+    assert not batch.failures
+    anomaly, = [item for item in batch.evidence if item.domain is EvidenceDomain.ANOMALY]
+    assert anomaly.confidence == confidence
+
+
+def test_numpy_boolean_is_not_a_price_but_numeric_scalars_still_work():
+    np = pytest.importorskip("numpy")
+    batch = numeric_batch(book_bid=np.bool_(True), basis=np.float32(3), vol=np.int64(15))
+    assert {item.source for item in batch.evidence} == {"anomaly", "regime"}
+    assert [failure.provider for failure in batch.failures] == ["book"]
+
+
+def test_conversion_error_from_a_numeric_subclass_does_not_disclose_its_payload():
+    class BadPrice(float):
+        def __float__(self):
+            raise RuntimeError("private synthetic quote")
+
+    failure, = numeric_batch(book_bid=BadPrice(10)).failures
+    assert failure.error == "bid must be a finite number"

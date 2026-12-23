@@ -2,19 +2,29 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from datetime import datetime
 from decimal import Decimal
+from numbers import Real
 from typing import Any
 
 from quantos.contracts import Evidence, EvidenceDomain
 from quantos.data import DataQualityState, MarketSnapshot
 
 
-def _as_float(value: Any) -> float:
-    if isinstance(value, Decimal):
-        return float(value)
-    return float(value)
+def _as_float(value: Any, label: str = "value") -> float:
+    """Keep the raw value out of the engine's failure report."""
+    error = f"{label} must be a finite number"
+    # Some scalar flags, including NumPy booleans, convert to 0.0 or 1.0.
+    if isinstance(value, (Real, Decimal, str, bytes, bytearray)) and not isinstance(value, bool):
+        try:
+            number = float(value)
+        except Exception:  # noqa: BLE001 - custom numeric conversions can echo the input
+            raise ValueError(error) from None
+        if math.isfinite(number):
+            return number
+    raise ValueError(error)
 
 
 def _snapshot(context: dict[str, Any], instrument: str, as_of: datetime) -> MarketSnapshot:
@@ -98,13 +108,13 @@ class TopOfBookLiquidityEvidenceProvider:
         if bid_raw is None or ask_raw is None:
             return ()
 
-        bid = _as_float(bid_raw)
-        ask = _as_float(ask_raw)
+        bid = _as_float(bid_raw, "bid")
+        ask = _as_float(ask_raw, "ask")
         if bid <= 0 or ask < bid:
-            raise ValueError(f"invalid top-of-book values: {bid}/{ask}")
+            raise ValueError("invalid top-of-book values")
 
-        mid = (bid + ask) / 2.0
-        spread_bps = (ask - bid) / mid * 10_000.0
+        mid = _as_float((bid + ask) / 2.0, "midpoint")
+        spread_bps = _as_float((ask - bid) / mid * 10_000.0, "spread")
         quality_confidences = [
             {
                 DataQualityState.HEALTHY: 1.0,
@@ -146,6 +156,7 @@ class ZScoreAnomalyEvidenceProvider:
         min_abs_z: float = 2.0,
         source: str | None = None,
     ) -> None:
+        min_abs_z = _as_float(min_abs_z, "min_abs_z")
         if min_abs_z <= 0:
             raise ValueError("min_abs_z must be positive")
         self.field = field
@@ -173,15 +184,23 @@ class ZScoreAnomalyEvidenceProvider:
             return ()
         mean = baseline.get("mean")
         std = baseline.get("std")
-        if mean is None or std is None or float(std) <= 0:
+        if mean is None or std is None:
+            return ()
+        std = _as_float(std, "baseline standard deviation")
+        if std <= 0:
             return ()
 
-        value = _as_float(raw)
-        zscore = (value - float(mean)) / float(std)
-        if abs(zscore) < self.min_abs_z:
+        value = _as_float(raw, "observation")
+        mean = _as_float(mean, "baseline mean")
+        zscore = _as_float((value - mean) / std, "z-score")
+        magnitude = abs(zscore)
+        if magnitude < self.min_abs_z:
             return ()
 
-        confidence = min(1.0, abs(zscore) / (self.min_abs_z * 2.0))
+        # Cap |z| / (2 * threshold) before doubling a large threshold or dividing by a tiny one.
+        confidence = 1.0
+        if magnitude - self.min_abs_z < self.min_abs_z:
+            confidence = (magnitude / self.min_abs_z) / 2.0
         return (
             Evidence(
                 domain=EvidenceDomain.ANOMALY,
@@ -194,8 +213,8 @@ class ZScoreAnomalyEvidenceProvider:
                     "instrument": instrument,
                     "field": self.field,
                     "value": value,
-                    "baseline_mean": float(mean),
-                    "baseline_std": float(std),
+                    "baseline_mean": mean,
+                    "baseline_std": std,
                     "zscore": zscore,
                     "threshold": self.min_abs_z,
                 },
@@ -214,6 +233,8 @@ class ScalarRegimeEvidenceProvider:
         high_threshold: float,
         source: str | None = None,
     ) -> None:
+        low_threshold = _as_float(low_threshold, "low_threshold")
+        high_threshold = _as_float(high_threshold, "high_threshold")
         if low_threshold >= high_threshold:
             raise ValueError("low_threshold must be below high_threshold")
         self.metric = metric
@@ -235,7 +256,7 @@ class ScalarRegimeEvidenceProvider:
         metrics = context.get("metrics", {})
         if self.metric not in metrics:
             return ()
-        value = float(metrics[self.metric])
+        value = _as_float(metrics[self.metric], "metric")
         if value < self.low_threshold:
             regime = "LOW"
         elif value > self.high_threshold:
