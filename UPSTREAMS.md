@@ -10,6 +10,7 @@ rather than reimplement generic infrastructure.
 | US-equity trading calendar | `exchange_calendars` / XNYS | Direct use |
 | Columnar analytics | Polars | Direct use |
 | Local analytical query engine | DuckDB | Direct use |
+| Temporal citation retrieval | [Graphiti 0.32.1 with Relate 1.0.1](docs/research/009-graphiti-asof.md) | Evaluated offline in an isolated process. DuckDB holds the authoritative versions. The optional in-memory graph can be rebuilt and discarded. |
 | Immutable analytical datasets | Parquet / PyArrow | Direct use |
 | Date-cluster percentile intervals, t-tests and FDR | SciPy / NumPy | Direct use on daily observations grouped by Polars |
 | Automated factor research | RD-Agent / Qlib | Run upstream experiments when needed and link their versioned results to local hypotheses |
