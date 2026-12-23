@@ -367,16 +367,31 @@ def test_identical_prices_and_freshness_cannot_hide_mixed_capture_rows(
         probe.verify(tmp_path)
 
 
-@pytest.mark.parametrize(("old", "new"), [
-    (b",150,0,", b",150,1,"),
-    (b",1300,", b",1301,"),
+@pytest.mark.parametrize(("old", "new", "reason"), [
+    (b",150,0,", b",150,1,", "event clocks"),
+    # Inconsistent lag is now blocked during CSV import, before the final clock check.
+    (b",1300,", b",1301,", "pair unavailable, unhealthy or different"),
 ])
 def test_reference_clocks_checked_even_when_event_time_matches(
-    probe, tmp_path, pair, monkeypatch, old, new,
+    probe, tmp_path, pair, monkeypatch, old, new, reason,
 ):
     _, csv = pair
     csv.write_bytes(csv.read_bytes().replace(old, new))
     pin_csv(probe, csv, monkeypatch)
+    with pytest.raises(ValueError, match=reason):
+        probe.verify(tmp_path)
+
+
+def test_replay_still_checks_lag_after_a_valid_import(probe, tmp_path, pair, monkeypatch):
+    original = probe.SnapshotBuilder.build
+
+    def changed_projection(*args, **kwargs):
+        snap = original(*args, **kwargs)
+        if snap.values:
+            return replace(snap, values={**snap.values, "ref.reference_lag_ms": 1301})
+        return snap
+
+    monkeypatch.setattr(probe.SnapshotBuilder, "build", changed_projection)
     with pytest.raises(ValueError, match="event clocks"):
         probe.verify(tmp_path)
 

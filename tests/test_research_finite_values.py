@@ -124,3 +124,51 @@ def test_invalid_explicit_clock_never_falls_back_to_stream_id(tmp_path, field):
     with pytest.raises(ValueError, match="No usable observations"):
         analyze_file(source, target)
     assert not target.exists()
+
+
+@pytest.mark.parametrize("include_event", [False, True], ids=["legacy-lag", "event"])
+def test_reference_must_be_valid_at_receipt_before_entry_or_exit(
+    tmp_path, include_event,
+):
+    path, target = tmp_path / "capture.csv", tmp_path / "research"
+    rows = []
+    for offset, age, book_age in [
+        (0, "1", "0"),
+        (1000, "11", "0"),  # event 1 ms after its supposed receipt
+        (1020, "10.00000000000000001", "0"),
+        (1030, "10", "0.00000000000000001"),
+        (1100, "10.0", "1.0"),  # valid at receipt, exactly at the tolerance
+    ]:
+        row = observation(
+            offset, reference_lag_ms=10, reference_receive_age_ms=age, book_age_ms=book_age,
+        )
+        if include_event:
+            row["reference_timestamp_ms"] = T0 + offset - 10
+        rows.append(row)
+    pl.DataFrame(rows).write_csv(path)
+    analyze_file(path, target, horizons_s=(1,), max_match_lag_ms=100)
+    retained = pl.read_parquet(target / "signals.parquet")
+    assert retained["observed_timestamp_ms"].to_list() == [T0, T0 + 1100]
+    assert retained["event_age_ms"].to_list() == [1, 10]
+    outcomes = pl.read_parquet(target / "forward_outcomes.parquet")
+    assert outcomes["forward_match_lag_ms"].to_list() == [100, None]
+    config = json.loads((target / "analysis_config.json").read_text())
+    assert config["unverified_or_late_observations"] == 3
+
+
+def test_disabling_freshness_filter_keeps_old_receipts_but_rejects_clock_conflicts():
+    rows = [
+        observation(0, reference_receive_age_ms=6000, reference_lag_ms=6000),
+        observation(1, reference_receive_age_ms=1, reference_lag_ms=0),
+        observation(2, reference_lag_ms=T0 + 3),  # negative event time
+        observation(3, reference_receive_age_ms=-1),
+        observation(4, book_age_ms=-1),
+    ]
+    signals = prepare_signals(pl.DataFrame(rows), max_event_age_ms=None)
+    assert signals["observed_timestamp_ms"].to_list() == [T0]
+
+
+def test_no_negative_book_receipt_even_if_freshness_filter_is_disabled():
+    rows = [observation(0, book_age_ms=T0), observation(1, book_age_ms=T0 + 2)]
+    signals = prepare_signals(pl.DataFrame(rows), max_event_age_ms=None)
+    assert signals["observed_timestamp_ms"].to_list() == [T0]
