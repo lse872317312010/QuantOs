@@ -50,6 +50,19 @@ All thresholds are CLI-configurable and persisted into analysis_config.json.
 
 ## Reading a saved gate
 
+The writer sets `available_at` to the later of the UTC generation clock and
+the last usable observation across all symbols. For a verified ISO capture
+it uses the full microsecond instant, even when several symbols share the
+last millisecond. Missing ISO clocks use the original millisecond key.
+[Forward matching](003-forward-outcomes.md) still uses milliseconds.
+
+If the analysis clock lagged behind the latest input, earlier reports could
+appear up to 999 microseconds before the capture. Preserve those originals,
+set the affected results aside and regenerate in a new directory. The
+[boundary test](../../tests/test_research_capture_time.py) reads the report
+one microsecond before availability and again at that instant. This check
+cannot establish the accuracy of the host clock or the time of distribution.
+
 The evidence provider selects one session, side, positive whole-second horizon
 and exact positive threshold. Thresholds must round-trip through the report's
 Float64 decimal representation. Equivalent spellings such as `10.0` and `1e1`
