@@ -220,6 +220,12 @@ Architecture:
 - [系统架构与记录职责](docs/architecture/system-platform.md)
 - [学习协议与验证流程](docs/architecture/continuous-learning.md)
 
+### P1 本地核验
+
+- [按 11 月 30 日的共同截止点核对声明原件和配对行情](docs/research/014-p1-pair-replay.md)
+- [从已保存的引用找回声明原段](docs/architecture/p1-fomc-citations.md)
+- [用 12 月实测包核对静止报价、接收时钟和连接记录](docs/research/015-p1-stream-replay.md)
+
 Architecture decisions:
 
 - `docs/decisions/0001-upstream-first.md`
