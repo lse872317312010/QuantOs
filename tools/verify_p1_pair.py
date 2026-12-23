@@ -1,10 +1,13 @@
 """Offline consistency check for the specific #23/#56 pair, never a stage approval."""
 
 import argparse
+import csv
 import json
+import re
 import shutil
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from io import StringIO
 from pathlib import Path
 from platform import python_version
 from tempfile import TemporaryDirectory
@@ -13,9 +16,17 @@ from time import perf_counter_ns, process_time_ns
 import duckdb
 from probe_p2_graphiti import BODY_SHA, PUBLISHED, TICK, URI
 
+from bstocks_alpha.capture_time import ISO_CAPTURE_PATTERN
 from bstocks_alpha.data_plane import BOOK_SOURCE_ID, REFERENCE_SOURCE_ID, register_basis_csv
 from quantos.contracts import EvidenceDomain
-from quantos.data import AnalyticalCatalog, DataQualityState, SnapshotBuilder, SnapshotSourceQuery
+from quantos.data import (
+    AnalyticalCatalog,
+    DataQualityReport,
+    DataQualityState,
+    SnapshotBuilder,
+    SnapshotSourceQuery,
+    assess_data_quality,
+)
 from quantos.data.catalog import SourceAvailabilityError
 from quantos.data.fomc import FomcArchive, StatementVersion
 from quantos.evidence.fomc import FomcStatementEvidenceProvider
@@ -173,26 +184,62 @@ def _statement(archive: FomcArchive, page: Path | None = None) -> dict:
     return statement
 
 
-def _market(catalog: AnalyticalCatalog) -> dict:
+def _market(catalog: AnalyticalCatalog, capture: bytes) -> dict:
     registrations = catalog.registered_sources()
-    for query in QUERIES:
-        entry = registrations.get(query.source_id)
+    source_ids = (BOOK_SOURCE_ID, REFERENCE_SOURCE_ID)
+    for key in source_ids:
+        entry = registrations.get(key)
         if entry is None or entry.source.metadata.get("capture_sha256") != CSV_SHA:
-            raise ValueError(f"unexpected capture SHA-256 for {query.source_id}")
+            raise ValueError(f"unexpected capture SHA-256 for {key}")
+        if entry.source.expected_interval_s != 1.0:
+            raise ValueError(f"unexpected source interval for {key}")
     builder = SnapshotBuilder(catalog)
+    # Event clocks use whole milliseconds. Availability keeps the exact capture instant.
+    ms = timedelta(milliseconds=1)
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    observed = (CAPTURE - epoch) // ms
+    book_age, ref_age, ref_lag = 150, 0, 1300
+    book_event = epoch + (observed - book_age) * ms
+    ref_event = epoch + (observed - ref_lag) * ms
 
     def snapshot(at):
         result = builder.build("SPYBUSDT.BINANCE", as_of=at, sources=QUERIES)
-        if tuple(q.source_id for q in result.quality) != (BOOK_SOURCE_ID, REFERENCE_SOURCE_ID):
-            raise ValueError("missing or unexpected quality sources")
+        if result.instrument_id != "SPYBUSDT.BINANCE" or result.as_of != at:
+            raise ValueError("unexpected snapshot instrument or cutoff")
+        if at < CAPTURE:
+            empty = tuple(
+                DataQualityReport.unavailable(key, at, "no observations") for key in source_ids
+            )
+            if result.source_ids or result.values or result.quality != empty:
+                raise ValueError("expected no observations before capture")
+            return result
+        if result.source_ids != source_ids:
+            raise ValueError("pair unavailable, unhealthy or different")
+        values = result.values
+        book = values.get("book.capture_sequence")
+        ref = values.get("ref.capture_sequence")
+        if type(book) is not int or type(ref) is not int or book < 1 or book != ref:
+            raise ValueError("unexpected paired capture sequence")
+        ages = (
+            values.get("book.book_age_ms"),
+            values.get("ref.reference_receive_age_ms"),
+            values.get("ref.reference_lag_ms"),
+        )
+        quality = tuple(
+            assess_data_quality(
+                registrations[key].source, as_of=at, last_event_at=event, observed_count=1
+            )
+            for key, event in zip(source_ids, (book_event, ref_event), strict=True)
+        )
+        if (
+            result.quality != quality
+            or ages != (book_age, ref_age, ref_lag)
+            or any(type(age) is not int for age in ages)
+        ):
+            raise ValueError("unexpected event clocks")
         return result
 
-    early = snapshot(CAPTURE - TICK)
-    if early.values or any(
-        q.state != DataQualityState.UNAVAILABLE or q.issues != ("no observations",)
-        for q in early.quality
-    ):
-        raise ValueError("expected no observations before capture")
+    snapshot(CAPTURE - TICK)
     captured = snapshot(CAPTURE)
     pair = snapshot(CUTOFF)
     if any(
@@ -204,24 +251,48 @@ def _market(catalog: AnalyticalCatalog) -> dict:
     # Read the provenance alongside the prices in the same snapshot projections.
     data = pair.values
     prices = {
-        "bid": data["book.bid"],
-        "ask": data["book.ask"],
-        "reference_price": data["ref.reference_price"],
+        "bid": data.get("book.bid"),
+        "ask": data.get("book.ask"),
+        "reference_price": data.get("ref.reference_price"),
     }
     if prices != EXPECTED:
         raise ValueError("pair unavailable, unhealthy or different")
-    sequence = data["book.capture_sequence"]
-    if type(sequence) is not int or sequence < 1 or sequence != data["ref.capture_sequence"]:
-        raise ValueError("unexpected paired capture sequence")
     if (
-        data["book.ts_available"] != CAPTURE
-        or data["ref.ts_available"] != CAPTURE
-        or data["book.book_age_ms"] != 150
-        or data["ref.reference_receive_age_ms"] != 0
-        or data["ref.reference_lag_ms"] != 1300
+        data.get("book.ts_available") != CAPTURE
+        or data.get("ref.ts_available") != CAPTURE
         or tuple(q.freshness_s for q in pair.quality) != (0.151, 1.301)
     ):
         raise ValueError("unexpected event clocks")
+    # Both projections can carry the same wrong sequence. Check the original records
+    # and use the last matching sequence to break ties at identical event clocks.
+    clocks = {
+        "observed_timestamp_ms": observed,
+        "available_timestamp_ms": observed,
+        "reference_timestamp_ms": observed - ref_lag,
+        "book_age_ms": book_age,
+        "reference_receive_age_ms": ref_age,
+        "reference_lag_ms": ref_lag,
+    }
+    sequence = data["book.capture_sequence"]
+    selected = None
+    for number, row in enumerate(csv.DictReader(StringIO(capture.decode())), 1):
+        # fromisoformat would truncate a later sub-microsecond sample to CAPTURE.
+        stamp = (row.get("observed_at_utc") or "").strip(" ")
+        if row.get("symbol") != "SPYBUSDT" or not re.fullmatch(ISO_CAPTURE_PATTERN, stamp):
+            continue
+        try:
+            sampled = datetime.fromisoformat(stamp)
+        except ValueError:
+            continue
+        if sampled == CAPTURE and all(
+            re.fullmatch(rf"[+]?0*{value}([.]0+)?", (row.get(key) or "").strip(" "))
+            for key, value in clocks.items()
+        ):
+            selected = number, row
+    if not selected or selected[0] != sequence or any(
+        float(selected[1].get(key) or "") != value for key, value in prices.items()
+    ):
+        raise ValueError("unexpected paired capture sequence or source row")
     late = snapshot(CUTOFF + timedelta(seconds=30))
     if late.values != data or any(q.state != DataQualityState.STALE for q in late.quality):
         raise ValueError("expected stale quotes on fixed input")
@@ -278,7 +349,7 @@ def verify(folder: Path, *, check_page: bool = False) -> dict:
         capture.write_bytes(data)
         catalog = AnalyticalCatalog(root / "market.duckdb")
         paths = register_basis_csv(catalog, capture, output_dir=root / "parquet")
-        market = _market(catalog)
+        market = _market(catalog, data)
     return {
         "scope": "issue-23-same-cutoff-only",
         "duckdb_version": duckdb.__version__,
