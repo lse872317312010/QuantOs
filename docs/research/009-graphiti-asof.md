@@ -46,3 +46,18 @@ env -i PATH=/usr/bin:/bin PYTHONPATH="$PWD/src" GRAPHITI_TELEMETRY_ENABLED=false
 两次独立运行的重建结果均一致。3 个真实段落的 ID 与 P1 离线清单一致。Linux x86-64、Python 3.12.16 上两次冷启动运行各约 2.1 秒，单进程峰值 RSS 约 179 MiB，独立环境约 235 MiB。未调用模型或付费接口。计算与下载未单独计费核算。仅为小样本单次测量。
 
 本次只检验指定段落的精确检索，不能证明开放式反证召回、海量索引性能或模型无后见偏差。反证的语义识别、失败案例与替代解释的检索尚待单独评估。保留直接归档查询作为对照。回退时停用实验并移除独立环境即可，任何历史原件均不需要迁移。
+
+## 同一份归档与直接检索逐项对照
+
+[对照程序](../../tools/verify_p2_projection.py)复用上述隔离环境。下面两条命令分别运行，不需要常驻后端。离线运行时禁用网络，只读挂载代码与需要的获准文件。第二条命令的 `BODY` 指向另行保管的 P1 正文副本。
+
+```bash
+env -i PATH=/usr/bin:/bin PYTHONPATH="$PWD/src" GRAPHITI_TELEMETRY_ENABLED=false PYTHON_DOTENV_DISABLED=1 OPENBLAS_NUM_THREADS=1 RAYON_NUM_THREADS=2 timeout 60 /tmp/quantos-p2-lab/bin/python -sB tools/verify_p2_projection.py --synthetic
+env -i PATH=/usr/bin:/bin PYTHONPATH="$PWD/src" GRAPHITI_TELEMETRY_ENABLED=false PYTHON_DOTENV_DISABLED=1 OPENBLAS_NUM_THREADS=1 RAYON_NUM_THREADS=2 timeout 60 /tmp/quantos-p2-lab/bin/python -sB tools/verify_p2_projection.py --body "$BODY"
+```
+
+每次只写一次临时库。逐个切点对照[时间线](../architecture/p2-fomc-timeline.md)、直接查档与实际图命中，再关图重开原库，重建比较。角色全部为背景。真实材料的时间线覆盖五段，图只收录第 1、2、5 段。仅按发布过滤的数量只作负对照。每个时点都检查对应边集、两端、段落标签、版本、时间与归属。已知旧关系也要用原版本核准首次接收与记录时刻。
+
+合成模式单独写入两版虚构材料，使用无效日期的占位 URI。第一版的发布票数与反对名单相符。修订后仍可精确回查第一版，四条已知引用中只有两条当前有效。新版的票数与名单冲突，应显示 `count_status=conflict`、`roll_available=false`。定位到两个段落不代表可以用它们确定反对者名单。
+
+输出为脱敏 JSON，`rebuild_equal` 只核对同轮重建。退出码 1 表示依赖、输入或复核失败，2 表示调用参数有误。在普通开发环境运行 `pytest -q tests/test_p2_projection.py tests/test_p2_graphiti_probe.py` 使用替代驱动测试[丢边、错误时钟、标签篡改和重建偏差](../../tests/test_p2_projection.py)，真实后端须另跑上述两个命令。
