@@ -6,7 +6,7 @@ import json
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,6 +18,7 @@ from quantos.evidence import EvidenceEngine
 from quantos.learning import EvidenceLink, EvidenceRole, HypothesisSpec, KnowledgeKind
 from quantos.risk import RiskEngine
 from quantos.workspace import AnalystReviewEngine
+from quantos.workspace.forecast import hypothesis_card, register_reviewed_forecast
 
 AT = datetime(2020, 1, 1, tzinfo=UTC)
 TEXT = "Synthetic observation only."
@@ -63,7 +64,7 @@ class Fixture:
         return RiskAssessment(0.1, blockers=("veto",) if kwargs["context"].get("veto") else ())
 
 
-def candidate(**context):
+def _session(**context):
     engine = AnalystReviewEngine(
         evidence_engine=EvidenceEngine((Fixture(),), required_providers=("fixture",)),
         risk_engine=RiskEngine((Fixture(),)),
@@ -73,7 +74,11 @@ def candidate(**context):
         instruments=("TEST",),
         as_of=AT,
         context_by_instrument={"TEST": context},
-    ).snapshot.candidates[0]
+    )
+
+
+def candidate(**context):
+    return _session(**context).snapshot.candidates[0]
 
 
 def draft():
@@ -119,9 +124,23 @@ def run():
     with TemporaryDirectory() as folder:
         path = Path(folder) / "synthetic.sqlite"
         journal = ForecastJournal.create(path)
-        item = candidate()
+        session = _session()
+        created = datetime.now(UTC)
         plan = draft()
-        review = fixture_review(plan, item, datetime.now(UTC))
+        plan = replace(
+            plan,
+            hypothesis=replace(plan.hypothesis, registered_at=created),
+            register_before=created + timedelta(minutes=5),
+        )
+        card = hypothesis_card(session, plan)
+
+        def simulated_decision(view):
+            # Only a fixture in this temporary directory. No real approver is authenticated.
+            return ReviewReceipt(
+                "synthetic-reviewer", datetime.now(UTC), view["proposal_sha256"], True,
+            )
+
+        review = simulated_decision(card)
         frames = []
 
         def capture(action, entry=None):
@@ -136,15 +155,20 @@ def run():
                 }
             )
 
-        first = journal.register(plan, item, review)
+        first = register_reviewed_forecast(session, plan, review=review, journal=journal)
         capture("register", first)
-        repeated = ForecastJournal(path).register(plan, item, review)
+        repeated = register_reviewed_forecast(
+            session, plan, review=review, journal=ForecastJournal(path),
+        )
         if repeated != first:
             raise RuntimeError("lost idempotency across reopen")
         capture("retry", repeated)
         changed = replace(plan, probability=0.65)
         try:
-            journal.register(changed, item, fixture_review(changed, item, datetime.now(UTC)))
+            register_reviewed_forecast(
+                session, changed, review=simulated_decision(hypothesis_card(session, changed)),
+                journal=journal,
+            )
         except ValueError as error:
             if str(error) != "forecast identifier conflict":
                 raise
@@ -159,17 +183,19 @@ def run():
             supersedes_digest=first.digest,
             hypothesis=replace(plan.hypothesis, version=2, registered_at=datetime.now(UTC)),
         )
-        renewed = fixture_review(revised, item, datetime.now(UTC))
+        renewed = simulated_decision(hypothesis_card(session, revised))
         for flag in ("missing", "veto"):
             try:
-                journal.register(revised, candidate(**{flag: True}), renewed)
+                register_reviewed_forecast(
+                    _session(**{flag: True}), revised, review=renewed, journal=journal,
+                )
             except ValueError as error:
                 if str(error) != "blocked or mismatched candidate":
                     raise
                 capture(flag)
             else:
                 raise RuntimeError("blocked candidate was registered")
-        second = journal.register(revised, item, renewed)
+        second = register_reviewed_forecast(session, revised, review=renewed, journal=journal)
         capture("revision", second)
         end = journal.withdraw("f2", reviewer=renewed.reviewer, reason="synthetic withdrawal")
         capture("withdraw", end)
@@ -184,6 +210,7 @@ def run():
         verified = ForecastJournal(backup).verify_recovery(_ordered_receipts(saved, through=3))
         return {
             "mode": "synthetic",
+            "first_review_card": card,
             "verified_backup_events": verified,
             "sqlite": sqlite3.sqlite_version,
             "frames": frames,

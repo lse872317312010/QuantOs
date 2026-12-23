@@ -79,7 +79,7 @@ def archive(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def review(tmp_path, archive):
+def review_engine(tmp_path, archive):
     providers = (
         DataQualityEvidenceProvider(),
         TopOfBookLiquidityEvidenceProvider(bid_field="book.bid", ask_field="book.ask"),
@@ -87,7 +87,7 @@ def review(tmp_path, archive):
         FomcStatementEvidenceProvider(archive, URI, 1),
     )
     journal = DecisionJournal(tmp_path / "review.jsonl")
-    engine = AnalystReviewEngine(
+    return AnalystReviewEngine(
         evidence_engine=EvidenceEngine(
             providers, required_providers=tuple(p.name for p in providers)
         ),
@@ -96,14 +96,17 @@ def review(tmp_path, archive):
         journal=journal,
     )
 
+
+@pytest.fixture
+def review(review_engine):
     def run(snap, *, at=None, blocked_by=None):
-        session = engine.review(
+        session = review_engine.review(
             instruments=(INSTRUMENT,),
             as_of=at or snap.as_of,
             context_by_instrument={INSTRUMENT: {"snapshot": snap}},
         )
         (candidate,) = session.snapshot.candidates
-        (saved,) = journal.entries()[-1]["candidates"]
+        (saved,) = review_engine.journal.entries()[-1]["candidates"]
         assert saved["state"] == candidate.state.value
         assert saved["risk"]["blockers"] == list(candidate.risk.blockers)
         if blocked_by:

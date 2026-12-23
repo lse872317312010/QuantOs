@@ -11,7 +11,7 @@ def _candidate_lines(rank: int, candidate: DecisionCandidate) -> list[str]:
         f"## {rank}. {candidate.instrument} — {candidate.stance.value}",
         "",
         f"- State: **{candidate.state.value}**",
-        f"- Confidence: **{candidate.confidence:.0%}**",
+        f"- Review confidence (0–1): **{candidate.confidence:.3f}**",
         f"- Decision score: **{candidate.decision_score:+.2f}**",
         f"- Review priority: **{candidate.priority_score:.3f}**",
         f"- Horizon: **{candidate.horizon}**",
@@ -47,6 +47,8 @@ def render_markdown(session: ReviewSession) -> str:
         f"As of: **{snapshot.as_of.isoformat()}**",
         "",
         "Ranked for human review only. This report is not an execution instruction.",
+        "Decision score, review priority and confidence are ranking heuristics.",
+        "Forecast probabilities are registered separately.",
         "",
     ]
 
