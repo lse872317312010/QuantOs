@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 import exchange_calendars as xcals
 import polars as pl
 
+from .capture_time import ISO_CAPTURE_PATTERN
 from .promotion import research_promotion_gate
 from .robustness import threshold_stability_report
 from .uncertainty import daily_net_summary, date_cluster_bootstrap
@@ -182,12 +183,7 @@ def _whole_ms(name: str) -> pl.Expr:
 def _capture_matches(observed: pl.Expr) -> pl.Expr:
     """Check the optional ISO clock without changing the millisecond research key."""
     text = pl.col("observed_at_utc").cast(pl.String).str.strip_chars(" ")
-    # Chrono accepts leap seconds and silently discards sub-microsecond digits.
-    # Require the collector's offset and lossless precision before comparing instants.
-    exact = text.str.contains(
-        r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-5][0-9]"
-        r"(?:[.][0-9]{1,6}0*)?(?:Z|[+-][0-9]{2}:[0-9]{2})$"
-    )
+    exact = text.str.contains(f"^{ISO_CAPTURE_PATTERN}$")
     instant = text.str.to_datetime("%+", time_unit="us", time_zone="UTC", strict=False)
     return (text.fill_null("") == "") | (exact & (instant.dt.epoch("ms") == observed))
 
