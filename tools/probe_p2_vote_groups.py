@@ -1,6 +1,7 @@
 """Offline dissent and roll-call probes. Never used by the frozen scorer."""
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -47,6 +48,27 @@ class RollCall:
     supporters: tuple[str, ...]
     groups: tuple[VoteGroup, ...]
     absent: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class CitedTally:
+    """The statement's explicit release vote, with its own paragraph citation."""
+
+    link: EvidenceLink
+    paragraph: int
+    votes_for: int
+    votes_against: int
+
+
+@dataclass(frozen=True)
+class CitedRollCall:
+    """All disclosed names share vote.link. Missing disclosures stay unknown."""
+
+    vote: VoteParagraph
+    supporters: tuple[str, ...] | None
+    absent: tuple[str, ...] | None
+    tally: CitedTally | None
+    count_status: str
 
 
 def _parse(text: str) -> RollCall | None:
@@ -111,19 +133,48 @@ def check_counts(archive: FomcArchive, uri: str, cutoff: datetime) -> dict:
     return counts
 
 
+def cited_roll_call(archive: FomcArchive, uri: str, cutoff: datetime) -> CitedRollCall | None:
+    """Read one unambiguous list at cutoff, even without a numerical tally.
+
+    None means the probe abstains. Archive and extraction errors propagate.
+    """
+    active = archive.as_of(uri, cutoff)
+
+    def link_for(number: int) -> EvidenceLink:
+        # Only positions enumerated from this checked version are cited.
+        return FomcStatementEvidenceProvider(archive, active.canonical_uri, number)._link(active)
+
+    _, _, result = _scan_version(active, link_for)
+    return result
+
+
 def _scan(
     archive: FomcArchive, active: StatementVersion, cutoff: datetime,
 ) -> tuple[dict, list[VoteParagraph]]:
+    def link_for(number: int) -> EvidenceLink:
+        return FomcStatementEvidenceProvider(archive, active.canonical_uri, number).evidence_link(
+            cutoff, version_id=active.version_id
+        )
+
+    counts, votes, _ = _scan_version(active, link_for)
+    return counts, votes
+
+
+def _scan_version(
+    active: StatementVersion, link_for: Callable[[int], EvidenceLink],
+) -> tuple[dict, list[VoteParagraph], CitedRollCall | None]:
     uri = active.canonical_uri
     if len(active.raw_body) > MAX_BYTES:
         raise ValueError("statement exceeds probe limit")
     if active.extraction_version != EXTRACTION_VERSION:
         raise ValueError("unsupported statement extraction version")
-    paragraphs = _paragraphs(active.raw_body)
+    paragraphs = active.paragraphs()
     if len(paragraphs) > MAX_PARAGRAPHS:
         raise ValueError("paragraph limit exceeded")
     votes = []
     tallies, lists, unresolved = [], [], []
+    named_roll = None
+    stated_tally = None
     for number, text in enumerate(paragraphs, 1):
         tally = signals(text).get("tally")
         roll = _parse(text)
@@ -131,13 +182,13 @@ def _scan(
             r"\b(?:vot(?:e[ds]?|ing)|dissent\w*|against|absent)\b", text, re.IGNORECASE
         ):
             continue
-        link = FomcStatementEvidenceProvider(archive, uri, number).evidence_link(
-            cutoff, version_id=active.version_id
-        )
+        link = link_for(number)
         citation = {"paragraph": number, "id": link.evidence_id}
         if tally:
+            stated_tally = CitedTally(link, number, *tally)
             tallies.append({**citation, "for": tally[0], "against": tally[1]})
         elif roll:
+            named_roll = roll
             votes.append(VoteParagraph(link, number, roll.groups))
             lists.append({
                 **citation,
@@ -162,6 +213,16 @@ def _scan(
             status = "conflict"
         elif not unresolved:
             status = "named-counts-match" if named["for"] else "dissent-count-only-match"
+    result = None
+    if (
+        len(votes) == 1
+        and named_roll is not None
+        and not unresolved
+        and status not in {"conflict", "ambiguous"}
+    ):
+        result = CitedRollCall(
+            votes[0], named_roll.supporters or None, named_roll.absent or None, stated_tally, status
+        )
     return {
         "version": active.version_id,
         "available": active.available_at.isoformat(),
@@ -170,7 +231,7 @@ def _scan(
         "tallies": tallies,
         "lists": lists,
         "unresolved": unresolved,
-    }, votes
+    }, votes, result
 
 
 @dataclass(frozen=True)
