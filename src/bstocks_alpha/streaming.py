@@ -355,6 +355,12 @@ async def collect_stream(
     if hasattr(streams, "url_paths") and streams.url_paths is None:
         streams.url_paths = [""]
     terminal_close = asyncio.Event()
+    forwarding_events = True
+
+    def report_event(event: str, connection_id: str, *_payload: Any) -> None:
+        if forwarding_events:
+            _transport_event(event, connection_id)
+
     try:
         _transport_event("connect_requested", "-")
         try:
@@ -369,7 +375,7 @@ async def collect_stream(
         if hasattr(connection, "on_connection"):
             for socket in connection.connections:
                 for event in ("open", "ping", "pong", "reconnect", "error", "close"):
-                    callback = partial(_transport_event, event, socket.id)
+                    callback = partial(report_event, event, socket.id)
                     connection.on_connection(event, callback, socket)
                 connection.on_connection("close", terminal_close.set, socket)
         else:
@@ -462,6 +468,8 @@ async def collect_stream(
         try:
             await streams.close_connection(close_session=True)
         finally:
+            # During SDK replacement, close can arrive in a later collection.
+            forwarding_events = False
             state.report_quality()
 
 
