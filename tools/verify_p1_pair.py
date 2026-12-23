@@ -17,14 +17,18 @@ import duckdb
 from probe_p2_graphiti import BODY_SHA, PUBLISHED, TICK, URI
 
 from bstocks_alpha.capture_time import ISO_CAPTURE_PATTERN
-from bstocks_alpha.data_plane import BOOK_SOURCE_ID, REFERENCE_SOURCE_ID, register_basis_csv
+from bstocks_alpha.data_plane import (
+    BOOK_SOURCE_ID,
+    REFERENCE_SOURCE_ID,
+    paired_basis_queries,
+    register_basis_csv,
+)
 from quantos.contracts import EvidenceDomain
 from quantos.data import (
     AnalyticalCatalog,
     DataQualityReport,
     DataQualityState,
     SnapshotBuilder,
-    SnapshotSourceQuery,
     assess_data_quality,
 )
 from quantos.data.catalog import SourceAvailabilityError
@@ -55,18 +59,7 @@ PARAGRAPH_SHA = {
     5: "7ed589c304d5cbde26cd20f77762f3b5c4352099352e248360821202155813b0",
 }
 EXPECTED = {"bid": 734.89, "ask": 734.92, "reference_price": 735.04}
-QUERIES = (
-    SnapshotSourceQuery(
-        BOOK_SOURCE_ID, "ts_event", "instrument_id",
-        ("bid", "ask", "book_age_ms", "capture_sequence", "ts_available"), prefix="book.",
-    ),
-    SnapshotSourceQuery(
-        REFERENCE_SOURCE_ID, "ts_event", "instrument_id",
-        ("reference_price", "reference_lag_ms", "reference_receive_age_ms",
-         "capture_sequence", "ts_available"),
-        prefix="ref.",
-    ),
-)
+QUERIES = paired_basis_queries()
 
 
 class PageMismatch(ValueError):

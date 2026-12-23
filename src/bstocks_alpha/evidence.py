@@ -15,12 +15,48 @@ import polars as pl
 from bstocks_alpha.capture_time import ISO_CAPTURE_PATTERN
 from quantos.contracts import Evidence, EvidenceDomain
 from quantos.data import DataQualityState, MarketSnapshot
+from quantos.time import as_utc
 
+from .data_plane import BOOK_SOURCE_ID, REFERENCE_SOURCE_ID
 from .features.basis import quote_basis
+
+
+def _paired_capture(snapshot: MarketSnapshot, as_of: datetime) -> dict[str, int | str]:
+    """Check two projections of a single registered capture at this review cutoff."""
+    cutoff = as_utc(as_of)
+    sources = {BOOK_SOURCE_ID, REFERENCE_SOURCE_ID}
+    if snapshot.as_of != cutoff:
+        raise ValueError("paired snapshot must be built at the review cutoff")
+    if len(snapshot.source_ids) != 2 or set(snapshot.source_ids) != sources:
+        raise ValueError("paired snapshot requires both bStocks sources")
+    if len(snapshot.quality) != 2 or {q.source_id for q in snapshot.quality} != sources:
+        raise ValueError("paired snapshot requires both quality reports")
+
+    values = snapshot.values
+    book = values.get("book.capture_sequence")
+    ref = values.get("ref.capture_sequence")
+    if type(book) is not int or type(ref) is not int or not 1 <= book < 2**63 or book != ref:
+        raise ValueError("book and reference must share a capture sequence")
+    available = as_utc(values.get("book.ts_available"))
+    if available > cutoff or available != as_utc(values.get("ref.ts_available")):
+        raise ValueError("book and reference must share a visible capture time")
+    for report in snapshot.quality:
+        if (
+            report.as_of != cutoff
+            or report.state == DataQualityState.UNAVAILABLE
+            or report.last_event_at is None
+            or report.last_event_at > available
+            or report.freshness_s != (cutoff - report.last_event_at).total_seconds()
+        ):
+            raise ValueError("paired quality report is unavailable or has inconsistent clocks")
+    return {"capture_sequence": book, "capture_available_at": available.isoformat()}
 
 
 class BStocksBasisEvidenceProvider:
     """Convert current book/reference state into directional microstructure evidence."""
+
+    def __init__(self, *, require_paired_capture: bool = False) -> None:
+        self.require_paired_capture = require_paired_capture
 
     @property
     def name(self) -> str:
@@ -38,13 +74,17 @@ class BStocksBasisEvidenceProvider:
             raise TypeError("context['snapshot'] must be a MarketSnapshot")
         snapshot.require_for_review(instrument, as_of)
 
-        required = ("book_bid", "book_ask", "reference_price")
-        if any(snapshot.values.get(key) is None for key in required):
+        if self.require_paired_capture:
+            capture = _paired_capture(snapshot, as_of)
+            required = ("book.bid", "book.ask", "ref.reference_price")
+        else:
+            capture = {}
+            required = ("book_bid", "book_ask", "reference_price")
+        prices = tuple(snapshot.values.get(key) for key in required)
+        if any(price is None for price in prices):
             return ()
 
-        quote = quote_basis(
-            snapshot.values["book_bid"], snapshot.values["book_ask"], snapshot.values["reference_price"]
-        )
+        quote = quote_basis(*prices)
         long_edge_bps = quote.long_edge_bps
         short_edge_bps = quote.short_edge_bps
 
@@ -79,6 +119,7 @@ class BStocksBasisEvidenceProvider:
                 directional_score=directional_score,
                 metadata={
                     "instrument": instrument,
+                    **capture,
                     "basis_bps": quote.basis_bps,
                     "long_edge_bps": long_edge_bps,
                     "short_edge_bps": short_edge_bps,

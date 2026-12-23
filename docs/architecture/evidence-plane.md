@@ -85,3 +85,52 @@ The current bStocks vertical contributes two generic evidence providers:
 
 This keeps "current opportunity" separate from "historical model evidence" while allowing them to
 appear together in the same human-facing decision view.
+
+### Reviewing one paired bStocks capture
+
+For a review that depends on one sampled pair, both projections must come from the same
+verified CSV. Check both registrations against the expected `capture_sha256` first, as in
+the [historical pair check](../research/014-p1-pair-replay.md) and the
+[session replay](../research/015-p1-stream-replay.md). A row number is local to a file.
+A `MarketSnapshot` alone cannot authenticate the file.
+
+The example takes a registered `catalog`, a canonical `instrument` and an aware `cutoff`.
+Rebuild the snapshot for each review time. Pass `include_book_update_id=True` only for
+a session known to contain update IDs. The REST pair can lack one.
+
+```python
+from bstocks_alpha.data_plane import paired_basis_queries
+from bstocks_alpha.evidence import BStocksBasisEvidenceProvider
+from quantos.data import SnapshotBuilder
+from quantos.evidence import (
+    DataQualityEvidenceProvider,
+    EvidenceEngine,
+    TopOfBookLiquidityEvidenceProvider,
+)
+
+snapshot = SnapshotBuilder(catalog).build(
+    instrument, as_of=cutoff, sources=paired_basis_queries()
+)
+providers = (
+    DataQualityEvidenceProvider(),
+    TopOfBookLiquidityEvidenceProvider(bid_field="book.bid", ask_field="book.ask"),
+    BStocksBasisEvidenceProvider(require_paired_capture=True),
+)
+engine = EvidenceEngine(providers, required_providers=tuple(p.name for p in providers))
+batch = engine.collect(instrument=instrument, as_of=cutoff, context={"snapshot": snapshot})
+```
+
+The paired provider checks the UTC review time against the snapshot and both quality reports.
+Both row numbers and both availability times must agree. The market event times may differ.
+Evidence records the common `capture_sequence` and `capture_available_at`. The default
+provider still accepts the historical flat fields.
+
+Two individually healthy feeds can select different rows if one event clock regresses.
+Reusing an older snapshot can also carry forward an obsolete health assessment. The paired
+provider rejects both inputs. Registering it as required lets the existing analyst workspace
+block the dependent review and retain the blocker in the journal. A fresh assessment that
+finds stale quotes continues through the existing quality and risk rules.
+
+The [offline integration test](../../tests/test_p1_review.py) adds a required FOMC paragraph,
+checks the capture and statement availability boundaries, exercises missing or damaged inputs, and reads the
+saved decision back. All prices and statement text in that test are synthetic.
