@@ -405,3 +405,101 @@ def test_identical_replacement_between_capture_and_cutoff_is_not_the_fixed_pair(
     pin_csv(probe, csv, monkeypatch)
     with pytest.raises(ValueError, match="pair unavailable, unhealthy or different"):
         probe.verify(tmp_path)
+
+
+@pytest.mark.parametrize("first", ["other-instrument", "older-event", "same-event"])
+def test_equal_sequences_must_identify_the_selected_csv_record(
+    probe, tmp_path, pair, monkeypatch, first,
+):
+    _, csv = pair
+    header, row = csv.read_bytes().splitlines()
+    decoy = row
+    if first == "other-instrument":
+        decoy = row.replace(b"SPYBUSDT", b"OTHERUSDT")
+    elif first == "older-event":
+        decoy = row.replace(b"1796021167474,1300", b"1796021167473,1301")
+    # With equal events and availability the higher sequence wins both ties.
+    other = row.replace(b"SPYBUSDT", b"OTHERUSDT")
+    csv.write_bytes(b"\n".join((header, decoy, row, other)) + b"\n")
+    pin_csv(probe, csv, monkeypatch)
+    assert probe.verify(tmp_path)["market"]["capture_sequence"] == 2
+    original = probe.SnapshotBuilder.build
+
+    def wrong_record(*args, **kwargs):
+        snap = original(*args, **kwargs)
+        if not snap.values:
+            return snap
+        values = {**snap.values, "book.capture_sequence": 1, "ref.capture_sequence": 1}
+        return replace(snap, values=values)
+
+    monkeypatch.setattr(probe.SnapshotBuilder, "build", wrong_record)
+    with pytest.raises(ValueError, match="capture sequence"):
+        probe.verify(tmp_path)
+
+
+def test_unchanged_health_labels_cannot_hide_a_changed_freshness_limit(
+    probe, tmp_path, pair, monkeypatch,
+):
+    register = probe.register_basis_csv
+
+    def slow_feed(catalog, *args, **kwargs):
+        paths = register(catalog, *args, **kwargs)
+        with catalog.connection() as db:
+            db.execute("UPDATE quantos_sources SET expected_interval_s = 2")
+        return paths
+
+    monkeypatch.setattr(probe, "register_basis_csv", slow_feed)
+    with pytest.raises(ValueError, match="source interval"):
+        probe.verify(tmp_path)
+
+
+def test_quarantined_rows_cannot_replace_the_original_sequence(probe, tmp_path, pair, monkeypatch):
+    _, csv = pair
+    header, row = csv.read_bytes().splitlines()
+    whole = row.replace(b",1300,", b",1300.00,")
+    submicrosecond = row.replace(b".774783", b".7747839")
+    malformed_lag = row.replace(b",1300,", b",1.3e3,")
+    csv.write_bytes(b"\n".join((header, row, whole, submicrosecond, malformed_lag)) + b"\n")
+    pin_csv(probe, csv, monkeypatch)
+    assert probe.verify(tmp_path)["market"]["capture_sequence"] == 2
+
+
+@pytest.mark.parametrize("damage", [
+    "instrument", "cutoff", "sources", "early-age", "capture-event", "quality-cutoff",
+    "late-age", "missing-sequence", "missing-receipt",
+])
+def test_correct_prices_cannot_certify_a_mismatched_snapshot(
+    probe, tmp_path, pair, monkeypatch, damage,
+):
+    original = probe.SnapshotBuilder.build
+
+    def altered(*args, **kwargs):
+        snap = original(*args, **kwargs)
+        book, ref = snap.quality
+        if snap.as_of < probe.CAPTURE and damage == "early-age":
+            book = replace(book, freshness_s=0)
+        if snap.as_of == probe.CAPTURE:
+            if damage == "capture-event":
+                book = replace(book, last_event_at=book.last_event_at - probe.TICK)
+            if damage == "sources":
+                return replace(snap, source_ids=snap.source_ids[:1])
+        if snap.as_of == probe.CUTOFF:
+            if damage == "instrument":
+                return replace(snap, instrument_id="OTHERUSDT.BINANCE")
+            if damage == "cutoff":
+                return replace(snap, as_of=snap.as_of + probe.TICK)
+            if damage == "quality-cutoff":
+                ref = replace(ref, as_of=probe.CAPTURE)
+            # A presence flag substituted for an observation compares equal to 1 or 0.
+            if damage == "missing-sequence":
+                return replace(snap, values={**snap.values, "ref.capture_sequence": True})
+            if damage == "missing-receipt":
+                return replace(snap, values={**snap.values, "ref.reference_receive_age_ms": False})
+        if snap.as_of > probe.CUTOFF and damage == "late-age":
+            ref = replace(ref, freshness_s=1.301)
+        return replace(snap, quality=(book, ref))
+
+    monkeypatch.setattr(probe.SnapshotBuilder, "build", altered)
+    code, report = probe.measured_replay(tmp_path)
+    assert code == 2 and report["result"] is None
+    assert report["error"] == {"type": "ValueError"}
