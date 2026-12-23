@@ -48,6 +48,20 @@ All thresholds are CLI-configurable and persisted into analysis_config.json.
 
     data/research/promotion_gate.csv
 
+## Reading a saved gate
+
+The evidence provider selects one session, side, positive whole-second horizon
+and exact positive threshold. Duplicate cells are ambiguous. The selected
+`available_at` must include seconds and a UTC offset (`Z` or `±HH:MM`). Extra
+fractional digits beyond microseconds must be zero. A future row contributes
+no evidence until its UTC availability time.
+
+For a visible row, reported metrics must be finite. Fold and date counts must
+be nonnegative integers. The positive fold rate and FDR q-value must lie in
+the inclusive range 0 to 1. A missing candidate rate still defaults to 0.8.
+Invalid values cause a provider error. Preserve the CSV and regenerate
+affected reports from verified inputs in a new directory.
+
 ## Non-meaning of RESEARCH_CANDIDATE
 
 This state does not authorize live capital. It only means the statistical research pipeline has
