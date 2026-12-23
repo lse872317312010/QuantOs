@@ -41,7 +41,7 @@ def _digest(value: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class ForecastDraft:
-    """Use the hypothesis's provisional time only to bound the reviewed inputs."""
+    """Bound reviewed inputs by draft time and revisions by the prior registration receipt."""
 
     forecast_id: str
     hypothesis: HypothesisSpec
@@ -52,6 +52,7 @@ class ForecastDraft:
     model_version: str
     prompt_version: str
     supersedes: str | None = None
+    supersedes_digest: str | None = None
 
     def _proposal(self, candidate: DecisionCandidate) -> dict:
         _required(
@@ -65,6 +66,8 @@ class ForecastDraft:
         )
         if self.supersedes is not None:
             _required(self.supersedes)
+        if self.supersedes_digest is not None:
+            _required(self.supersedes_digest)
         if type(self.probability) not in (int, float) or not 0 <= self.probability <= 1:
             raise ValueError("invalid probability")
         if (
@@ -103,6 +106,8 @@ class ForecastDraft:
         return proposal
 
     def fingerprint(self, candidate: DecisionCandidate) -> str:
+        if (self.supersedes is None) != (self.supersedes_digest is None):
+            raise ValueError("supply predecessor digest and ID together")
         return _digest(_encode(self._proposal(candidate)))
 
 
@@ -254,12 +259,21 @@ def _check_revision(entry: JournalEntry, previous: JournalEntry | None) -> None:
         )
         draft_at = as_utc(datetime.fromisoformat(proposal["draft_at"]))
         as_of = as_utc(datetime.fromisoformat(proposal["as_of"]))
+        if previous is None:
+            linked = proposal.get("supersedes_digest") is None
+        elif "supersedes_digest" in proposal:
+            linked = proposal["supersedes_digest"] == previous.digest
+        else:
+            # Old histories used only IDs. Once a reviewed proposal binds the chain
+            # (including null on a new first version), do not allow a downgrade.
+            linked = "supersedes_digest" not in json.loads(previous.payload)["proposal"]
         valid = (
             proposal["forecast_id"] == entry.forecast_id
             and hypothesis["hypothesis_id"] == entry.hypothesis_id
             and type(hypothesis["version"]) is int
             and hypothesis["version"] == entry.version == (previous.version + 1 if previous else 1)
             and proposal["supersedes"] == (previous.forecast_id if previous else None)
+            and linked
             and review.approved is True
             and review.proposal_sha256 == _digest(_encode(proposal))
             and as_of <= draft_at <= review.reviewed_at <= entry.recorded_at
@@ -390,9 +404,14 @@ class ForecastJournal:
             not isinstance(review, ReviewReceipt)
             or review.approved is not True
             or review.reviewed_at < draft.hypothesis.registered_at
-            or review.proposal_sha256 != _digest(_encode(proposal))
         ):
             raise ValueError("approved review does not match the draft")
+        legacy = review.proposal_sha256 != _digest(_encode(proposal))
+        if legacy:
+            # Reconstruct the old wire format solely for an exact, already committed retry.
+            supplied = proposal.pop("supersedes_digest")
+            if supplied is not None or review.proposal_sha256 != _digest(_encode(proposal)):
+                raise ValueError("approved review does not match the draft")
         payload = _encode({"proposal": proposal, "review": asdict(review)})
         with _open(self.path) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -408,6 +427,8 @@ class ForecastJournal:
                 if existing.payload != payload:
                     raise ValueError("forecast identifier conflict")
                 return existing
+            if legacy:
+                raise ValueError("legacy review only valid for an existing registration retry")
 
             h = draft.hypothesis
             row = db.execute(
@@ -420,6 +441,8 @@ class ForecastJournal:
                 (head.version + 1, head.forecast_id) if head else (1, None)
             ):
                 raise ValueError("stale predecessor or version conflict")
+            if draft.supersedes_digest != (head.digest if head else None):
+                raise ValueError("predecessor digest mismatch")
             now = _now()
             if review.reviewed_at > now or (head and head.recorded_at > review.reviewed_at):
                 raise ValueError("future or stale review")

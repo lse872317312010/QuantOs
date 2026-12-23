@@ -139,7 +139,8 @@ def run():
         revised = replace(
             changed,
             forecast_id="f2",
-            supersedes="f1",
+            supersedes=first.forecast_id,
+            supersedes_digest=first.digest,
             hypothesis=replace(plan.hypothesis, version=2, registered_at=datetime.now(UTC)),
         )
         renewed = fixture_review(revised, item, datetime.now(UTC))
