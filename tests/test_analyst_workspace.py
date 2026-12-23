@@ -112,6 +112,9 @@ def test_markdown_report_exposes_evidence_risk_and_human_review_boundary(tmp_pat
     assert "# QuantOs analyst review" in report
     assert "AAA positive signal" in report
     assert "human review only" in report
+    (candidate,) = session.snapshot.candidates
+    assert f"Review confidence (0–1): **{candidate.confidence:.3f}**" in report
+    assert "Forecast probabilities are registered separately." in report
     assert "regime: NORMAL" in report
 
 

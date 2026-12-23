@@ -11,7 +11,7 @@ from datetime import UTC, date, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 
-from quantos.contracts import DecisionCandidate, DecisionState, RiskAssessment
+from quantos.contracts import DecisionCandidate, DecisionState, Evidence, RiskAssessment
 from quantos.learning import (
     ForecastRegistration,
     HypothesisSpec,
@@ -42,6 +42,42 @@ def _encode(value: object) -> str:
 
 def _digest(value: str) -> str:
     return sha256(value.encode("utf-8")).hexdigest()
+
+
+def cited_evidence(
+    hypothesis: HypothesisSpec, candidate: DecisionCandidate,
+) -> tuple[Evidence, ...]:
+    """Match the sources on a candidate, in hypothesis citation order."""
+    if hypothesis.instruments != (candidate.instrument,):
+        raise ValueError("citation instrument mismatch")
+    result = []
+    if candidate.as_of > hypothesis.registered_at:
+        raise ValueError("draft predates its candidate")
+    # Match frozen provenance, never a summary, confidence or directional score.
+    for link in hypothesis.evidence:
+        matches = [
+            e for e in candidate.evidence if e.metadata.get("evidence_id") == link.evidence_id
+        ]
+        if len(matches) != 1:
+            raise ValueError("missing or ambiguous citation")
+        item = matches[0]
+        # The source fixes the kind, the hypothesis chooses the role.
+        # Legacy providers without a kind can supply observations only.
+        source_kind = item.metadata.get("kind", KnowledgeKind.OBSERVATION.value)
+        if (
+            source_kind != link.kind.value
+            or link.available_at > candidate.as_of
+            or item.available_at != link.available_at
+            or item.observed_at != link.published_at
+            or item.metadata.get("version_id") != link.content_sha256
+            or item.metadata.get("source_family") != link.source_family
+            or item.metadata.get("canonical_uri") != link.source_uri
+            or item.metadata.get("first_seen_at") != link.first_seen_at.isoformat()
+            or item.metadata.get("recorded_at") != link.recorded_at.isoformat()
+        ):
+            raise ValueError("citation provenance mismatch")
+        result.append(item)
+    return tuple(result)
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,31 +130,7 @@ class ForecastDraft:
             or self.hypothesis.instruments != (candidate.instrument,)
         ):
             raise ValueError("blocked or mismatched candidate")
-        if candidate.as_of > self.hypothesis.registered_at:
-            raise ValueError("draft predates its candidate")
-        # Match frozen provenance, never a summary, confidence or directional score.
-        for link in self.hypothesis.evidence:
-            matches = [
-                e for e in candidate.evidence if e.metadata.get("evidence_id") == link.evidence_id
-            ]
-            if len(matches) != 1:
-                raise ValueError("missing or ambiguous citation")
-            item = matches[0]
-            # The source fixes the kind, the hypothesis chooses the role.
-            # Legacy providers without a kind can supply observations only.
-            source_kind = item.metadata.get("kind", KnowledgeKind.OBSERVATION.value)
-            if (
-                source_kind != link.kind.value
-                or link.available_at > candidate.as_of
-                or item.available_at != link.available_at
-                or item.observed_at != link.published_at
-                or item.metadata.get("version_id") != link.content_sha256
-                or item.metadata.get("source_family") != link.source_family
-                or item.metadata.get("canonical_uri") != link.source_uri
-                or item.metadata.get("first_seen_at") != link.first_seen_at.isoformat()
-                or item.metadata.get("recorded_at") != link.recorded_at.isoformat()
-            ):
-                raise ValueError("citation provenance mismatch")
+        cited_evidence(self.hypothesis, candidate)
         proposal = asdict(self)
         if self.register_before is None:
             # Keep the exact historical representation for unbounded rehearsals.
@@ -129,10 +141,15 @@ class ForecastDraft:
         proposal["as_of"] = candidate.as_of
         return proposal
 
-    def fingerprint(self, candidate: DecisionCandidate) -> str:
+    def proposal_for_review(self, candidate: DecisionCandidate) -> tuple[dict, str]:
+        """Return the exact JSON fields and digest that the journal will check."""
         if (self.supersedes is None) != (self.supersedes_digest is None):
             raise ValueError("supply predecessor digest and ID together")
-        return _digest(_encode(self._proposal(candidate)))
+        encoded = _encode(self._proposal(candidate))
+        return json.loads(encoded), _digest(encoded)
+
+    def fingerprint(self, candidate: DecisionCandidate) -> str:
+        return self.proposal_for_review(candidate)[1]
 
 
 @dataclass(frozen=True, slots=True)
