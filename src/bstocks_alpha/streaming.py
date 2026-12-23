@@ -25,7 +25,7 @@ from .binance_market import public_spot_client
 from .dataset import append_snapshot_csv
 from .scanner import summarize
 from .snapshot import BasisObservation, _observation
-from .universe import BStockInstrument, discover_bstocks
+from .universe import BStockInstrument, discover_bstocks, normalize_symbols
 
 MAX_STREAMS_PER_CONNECTION = 1024
 DEFAULT_SUBSCRIPTION_DELAY_SECONDS = 0.30
@@ -89,12 +89,21 @@ class LiveBasisState:
 
     @staticmethod
     def _now_ms() -> int:
-        return int(time.time() * 1000)
+        return time.time_ns() // 1_000_000
 
-    def on_book(self, data: Any, received_timestamp_ms: int | None = None) -> None:
-        self._book_counts[self._apply_book(data, received_timestamp_ms)] += 1
+    def on_book(
+        self,
+        data: Any,
+        received_timestamp_ms: int | None = None,
+        *,
+        expected_symbol: str | None = None,
+    ) -> None:
+        result = self._apply_book(data, received_timestamp_ms, expected_symbol)
+        self._book_counts[result] += 1
 
-    def _apply_book(self, data: Any, received_timestamp_ms: int | None) -> str:
+    def _apply_book(
+        self, data: Any, received_timestamp_ms: int | None, expected_symbol: str | None
+    ) -> str:
         received = self._now_ms() if received_timestamp_ms is None else received_timestamp_ms
         symbol = getattr(data, "s", None)
         bid = getattr(data, "b", None)
@@ -102,6 +111,8 @@ class LiveBasisState:
         if not isinstance(symbol, str) or not symbol.strip():
             return "missing_field"
         key = symbol.upper()
+        if expected_symbol is not None and key != expected_symbol.upper():
+            return "symbol_mismatch"
         update_id = getattr(data, "u", None)
         try:
             in_order = _record_receipt(self._book_clocks, key, received)
@@ -112,7 +123,9 @@ class LiveBasisState:
                 update_id = _sequence(update_id)
         except (ValueError, TypeError, OverflowError):
             return "invalid_value"
-        if ask < bid:
+        # Snapshot midpoints use (bid + ask) / 2. Reject overflow before
+        # consuming the update ID, independently of the current reference.
+        if ask < bid or not math.isfinite(bid + ask):
             return "invalid_value"
         if not in_order:
             return "clock_rollback"
@@ -128,10 +141,19 @@ class LiveBasisState:
         self._books[key] = _BookState(bid, ask, update_id, received)
         return "accepted"
 
-    def on_reference(self, data: Any, received_timestamp_ms: int | None = None) -> None:
-        self._reference_counts[self._apply_reference(data, received_timestamp_ms)] += 1
+    def on_reference(
+        self,
+        data: Any,
+        received_timestamp_ms: int | None = None,
+        *,
+        expected_symbol: str | None = None,
+    ) -> None:
+        result = self._apply_reference(data, received_timestamp_ms, expected_symbol)
+        self._reference_counts[result] += 1
 
-    def _apply_reference(self, data: Any, received_timestamp_ms: int | None) -> str:
+    def _apply_reference(
+        self, data: Any, received_timestamp_ms: int | None, expected_symbol: str | None
+    ) -> str:
         received = self._now_ms() if received_timestamp_ms is None else received_timestamp_ms
         symbol = getattr(data, "s", None)
         price = getattr(data, "r", None)
@@ -139,6 +161,8 @@ class LiveBasisState:
         if not isinstance(symbol, str) or not symbol.strip():
             return "missing_field"
         key = symbol.upper()
+        if expected_symbol is not None and key != expected_symbol.upper():
+            return "symbol_mismatch"
         try:
             in_order = _record_receipt(self._reference_clocks, key, received)
             if price is None or valid_at is None:
@@ -228,13 +252,14 @@ def _select_instruments(
     instruments: list[BStockInstrument],
     symbols: set[str] | None,
 ) -> list[BStockInstrument]:
-    if not symbols:
-        return instruments
-    selected = [item for item in instruments if item.symbol in symbols]
-    missing = symbols - {item.symbol for item in selected}
-    if missing:
-        raise ValueError(f"Requested symbols are not discovered bStocks: {sorted(missing)}")
-    return selected
+    if symbols is not None:
+        instruments = [item for item in instruments if item.symbol in symbols]
+        missing = symbols - {item.symbol for item in instruments}
+        if missing:
+            raise ValueError(f"Requested symbols are not discovered bStocks: {sorted(missing)}")
+    if not instruments:
+        raise ValueError("No eligible bStocks discovered")
+    return instruments
 
 
 def _transport_event(event: str, connection_id: str, *_payload: Any) -> None:
@@ -247,16 +272,28 @@ def _transport_event(event: str, connection_id: str, *_payload: Any) -> None:
 
 def _ws_proxy_from_env() -> dict[str, str | int]:
     """Read an explicitly selected HTTP(S) gateway for the official SDK."""
-    proxy = urlsplit(os.environ.get("WSS_PROXY", ""))
-    if (proxy.scheme not in {"http", "https"} or not proxy.hostname
+    raw = os.environ.get("WSS_PROXY", "")
+    error = "WSS_PROXY must be an HTTP(S) proxy origin without credentials"
+    try:
+        proxy = urlsplit(raw)
+        host, port = proxy.hostname, proxy.port
+    except ValueError:
+        # URL and port parsing errors can contain the original input.
+        raise ValueError(error) from None
+    if (proxy.scheme not in {"http", "https"} or not host or port == 0
             or proxy.username is not None or proxy.password is not None
-            or proxy.path not in {"", "/"} or proxy.query or proxy.fragment):
-        raise ValueError("WSS_PROXY must be an HTTP(S) proxy origin without credentials")
-    host = proxy.hostname
+            or proxy.path not in {"", "/"} or any(c in raw for c in "\\?#")
+            or any(c.isspace() or not c.isprintable() for c in raw)):
+        raise ValueError(error)
+    host = f"[{host}]" if ":" in host else host
+    # urlsplit accepts empty ports and may ignore text after an IPv6 literal.
+    authority_host = proxy.netloc if port is None else proxy.netloc.rsplit(":", 1)[0]
+    if authority_host.lower() != host.lower():
+        raise ValueError(error)
     return {
         "protocol": proxy.scheme,
-        "host": f"[{host}]" if ":" in host else host,
-        "port": proxy.port or (443 if proxy.scheme == "https" else 80),
+        "host": host,
+        "port": port if port is not None else (443 if proxy.scheme == "https" else 80),
     }
 
 
@@ -272,15 +309,21 @@ async def collect_stream(
     subscription_delay_seconds: float = DEFAULT_SUBSCRIPTION_DELAY_SECONDS,
 ) -> None:
     """Collect synchronized bStocks book/reference snapshots from official Binance streams."""
-    if discovery_timeout_ms is not None and discovery_timeout_ms <= 0:
-        raise ValueError("discovery_timeout_ms must be positive")
-    if sample_seconds <= 0:
-        raise ValueError("sample_seconds must be positive")
-    if subscription_delay_seconds < 0.25:
+    if discovery_timeout_ms is not None and (
+        type(discovery_timeout_ms) is not int or discovery_timeout_ms <= 0
+    ):
+        raise ValueError("discovery_timeout_ms must be a positive integer")
+    if not math.isfinite(duration_seconds):
+        raise ValueError("duration_seconds must be finite")
+    if not math.isfinite(sample_seconds) or sample_seconds <= 0:
+        raise ValueError("sample_seconds must be finite and positive")
+    if not math.isfinite(subscription_delay_seconds) or subscription_delay_seconds < 0.25:
         raise ValueError("subscription_delay_seconds must be >= 0.25 to respect stream controls")
 
     ws_proxy = _ws_proxy_from_env() if use_wss_proxy else None
-    requested = {symbol.upper() for symbol in symbols} if symbols else None
+    requested = normalize_symbols(symbols)
+    if requested is not None and len(requested) * 2 > MAX_STREAMS_PER_CONNECTION:
+        raise ValueError("Requested symbols exceed Binance single-connection limit")
     print(f"discovery_started observed_at_utc={datetime.now(UTC).isoformat()}", flush=True)
     try:
         instruments = discover_bstocks(
@@ -312,6 +355,12 @@ async def collect_stream(
     if hasattr(streams, "url_paths") and streams.url_paths is None:
         streams.url_paths = [""]
     terminal_close = asyncio.Event()
+    forwarding_events = True
+
+    def report_event(event: str, connection_id: str, *_payload: Any) -> None:
+        if forwarding_events:
+            _transport_event(event, connection_id)
+
     try:
         _transport_event("connect_requested", "-")
         try:
@@ -326,32 +375,81 @@ async def collect_stream(
         if hasattr(connection, "on_connection"):
             for socket in connection.connections:
                 for event in ("open", "ping", "pong", "reconnect", "error", "close"):
-                    callback = partial(_transport_event, event, socket.id)
+                    callback = partial(report_event, event, socket.id)
                     connection.on_connection(event, callback, socket)
                 connection.on_connection("close", terminal_close.set, socket)
         else:
             _transport_event("callbacks_unavailable", "-")
 
-        for instrument in instruments:
-            book_stream = await connection.book_ticker(symbol=instrument.symbol.lower())
-            book_stream.on("message", state.on_book)
-            handles.append(book_stream)
-            await asyncio.sleep(subscription_delay_seconds)
+        async def subscribe() -> None:
+            expected = set()
+            for instrument in instruments:
+                symbol = instrument.symbol.lower()
+                for request, suffix, callback in (
+                    (connection.book_ticker, "bookTicker", state.on_book),
+                    (connection.reference_price, "referencePrice", state.on_reference),
+                ):
+                    if terminal_close.is_set():
+                        return
+                    stream = await request(symbol=symbol)
+                    stream.on("message", partial(callback, expected_symbol=instrument.symbol))
+                    handles.append(stream)
+                    expected.add(f"{symbol}@{suffix}")
+                    await asyncio.sleep(subscription_delay_seconds)
 
-            reference_stream = await connection.reference_price(symbol=instrument.symbol.lower())
-            reference_stream.on("message", state.on_reference)
-            handles.append(reference_stream)
-            await asyncio.sleep(subscription_delay_seconds)
+            # SDK handles confirm local registration only. Ask the server once.
+            if terminal_close.is_set():
+                return
+            error = "WebSocket subscription confirmation failed"
+            try:
+                listing = await connection.list_subscribe()
+            except ValueError:
+                raise ConnectionError(error) from None
+            if not isinstance(listing, dict) or "error" in listing or "code" in listing:
+                raise ConnectionError(error)
+            active = listing.get("result")
+            if (
+                not expected
+                or len(expected) != stream_count
+                or not isinstance(active, list)
+                or len(active) != stream_count
+                or not all(isinstance(name, str) for name in active)
+                or set(active) != expected
+            ):
+                raise ConnectionError(error)
 
-        print(f"subscribed instruments={len(instruments)} streams={len(handles)}")
+        # A terminal close can arrive during pacing or while awaiting the listing.
+        startup = asyncio.create_task(subscribe())
+        closed = asyncio.create_task(terminal_close.wait())
+        try:
+            await asyncio.wait((startup, closed), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            startup.cancel()
+            closed.cancel()
+            await asyncio.gather(startup, closed, return_exceptions=True)
+        if terminal_close.is_set():
+            raise ConnectionError("WebSocket closed during collection")
+        try:
+            startup.result()
+        except Exception:
+            _transport_event("subscription_failed", "-")
+            raise
+
+        print(f"subscribed instruments={len(instruments)} streams={len(handles)}", flush=True)
 
         loop = asyncio.get_running_loop()
         deadline = None if duration_seconds <= 0 else loop.time() + duration_seconds
 
-        while deadline is None or loop.time() < deadline:
+        while True:
+            timeout = sample_seconds
+            if deadline is not None:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
+                timeout = min(timeout, remaining)
             if not terminal_close.is_set():
                 try:
-                    await asyncio.wait_for(terminal_close.wait(), timeout=sample_seconds)
+                    await asyncio.wait_for(terminal_close.wait(), timeout=timeout)
                 except TimeoutError:
                     pass
             if terminal_close.is_set():
@@ -370,6 +468,8 @@ async def collect_stream(
         try:
             await streams.close_connection(close_session=True)
         finally:
+            # During SDK replacement, close can arrive in a later collection.
+            forwarding_events = False
             state.report_quality()
 
 
@@ -398,12 +498,15 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    args = _parser().parse_args()
+    parser = _parser()
+    args = parser.parse_args()
     symbols = (
         {item.strip().upper() for item in args.symbols.split(",") if item.strip()}
-        if args.symbols
+        if args.symbols is not None
         else None
     )
+    if symbols is not None and not symbols:
+        parser.error("--symbols requires at least one symbol")
     asyncio.run(
         collect_stream(
             csv_path=args.csv,

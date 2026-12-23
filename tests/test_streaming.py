@@ -104,12 +104,16 @@ def test_transport_evidence_from_local_websocket(tmp_path, monkeypatch, capsys, 
     async def serve(request):
         ws = web.WebSocketResponse()
         await ws.prepare(request)
-        subscriptions = 0
+        subscriptions = []
         async for message in ws:
             if message.type == web.WSMsgType.TEXT:
-                subscriptions += 1
-                await ws.send_json({"id": message.json()["id"], "result": None})
-                if subscriptions == 2:
+                data = message.json()
+                if data["method"] == "LIST_SUBSCRIPTIONS":
+                    await ws.send_json({"id": data["id"], "result": subscriptions})
+                    continue
+                subscriptions.extend(data["params"])
+                await ws.send_json({"id": data["id"], "result": None})
+                if len(subscriptions) == 2:
                     tick = {"stream": "spybusdt@bookTicker",
                             "data": {"u": 42, "s": "SPYBUSDT", "b": "99", "B": "1",
                                      "a": "100", "A": "1"}}
