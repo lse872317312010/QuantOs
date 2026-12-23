@@ -8,9 +8,11 @@ import polars as pl
 import pytest
 
 from bstocks_alpha import research
+from bstocks_alpha.data_plane import register_basis_csv
 from bstocks_alpha.evidence import BStocksResearchGateEvidenceProvider
 from bstocks_alpha.research import analyze_file, prepare_signals
 from bstocks_alpha.validation import MATCHED_EXIT_MS
+from quantos.data import AnalyticalCatalog
 
 START = datetime(2026, 7, 2, 14, tzinfo=UTC)
 
@@ -118,6 +120,45 @@ def test_unrepresentable_or_malformed_iso_cannot_be_reinterpreted_as_missing(tmp
     with pytest.raises(ValueError, match="No usable observations"):
         analyze_file(path, target)
     assert not target.exists()
+
+
+@pytest.mark.parametrize(("name", "replacement"), [
+    ("available_timestamp_ms", "AVAILABLE_TIMESTAMP_MS"),
+    ("observed_at_utc", "Observed_At_Utc"),
+    ("available_timestamp_ms", " available_timestamp_ms "),
+    ("reference_timestamp_ms", "REFERENCE_TIMESTAMP_MS"),
+    ("observed_at_utc", "observed_at_utc,observed_at_utc"),
+    ("available_timestamp_ms", "available_timestamp_ms,AVAILABLE_TIMESTAMP_MS"),
+    ("symbol", "symbol,symbol"),
+])
+def test_capture_header_cannot_hide_a_late_or_conflicting_receipt(tmp_path, name, replacement):
+    # Both engines can silently rename a repeated field. An unrecognized optional
+    # clock can also make the old book_update_id fallback appear sufficient.
+    row = capture(START, START.isoformat()) | {
+        "base_asset": "X", "inferred_underlying_ticker": "X", "spread_bps": 10.0,
+        "reference_price": 100.0, "external_calculation_id": 1,
+    }
+    conflict = {
+        "available_timestamp_ms": row["observed_timestamp_ms"] + 30_000,
+        "observed_at_utc": (START + timedelta(seconds=1)).isoformat(),
+        "reference_timestamp_ms": row["observed_timestamp_ms"] + 1,
+        "symbol": "OTHER",
+    }[name]
+    parts = replacement.split(",")
+    names, cells = list(row), list(row.values())
+    index = names.index(name)
+    names[index:index + 1] = parts
+    cells[index:index + 1] = [row[name], conflict] if len(parts) == 2 else [conflict]
+    source = tmp_path / "capture.csv"
+    source.write_text(",".join(names) + "\n" + ",".join(map(str, cells)) + "\n")
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    with pytest.raises(ValueError, match="header"):
+        register_basis_csv(catalog, source, output_dir=tmp_path / "pairs")
+    assert not list((tmp_path / "pairs").glob("*.parquet"))
+    assert not catalog.list_sources()
+    with pytest.raises(ValueError, match="header"):
+        analyze_file(source, tmp_path / "report", horizons_s=(1,))
+    assert not (tmp_path / "report").exists()
 
 
 @pytest.mark.parametrize("mode", ["exact", "mixed", "blank", "legacy", "rerun"])

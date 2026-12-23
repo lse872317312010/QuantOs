@@ -51,6 +51,22 @@ The reference event has its vendor timestamp. For bookTicker, the book timestamp
 receipt reconstructed from sample time and book age. Sampling an unchanged book preserves
 its age. The health report measures quote age. Connection status requires separate telemetry.
 
+The [bStocks importer](../../src/bstocks_alpha/data_plane.py) treats each symbol as
+an exact, nonblank string. Values such as `1.0` and `1` identify different instruments.
+Each CSV field needs a unique, nonempty header. Use the collector's exact spellings
+for `observed_at_utc`, `available_timestamp_ms`, `reference_timestamp_ms` and
+`book_update_id` so that an explicit receipt cannot be mistaken for a missing one.
+The importer computes `capture_sequence`, `ts_observed_ms`, `known_ms`, `ts_capture`,
+`instrument_id`, `ts_book`, `ts_reference` and `ts_available`. Supplying one of these
+names in any ASCII case stops the import before either feed is published.
+
+Earlier imports could merge text keys through numeric or Boolean inference, or
+publish a late quote early when an input column shadowed a computed clock.
+Keep the affected catalog and files for audit. Verify the original CSV header
+and both feeds, then import into a new directory and catalog before reusing
+the data. The [paired import tests](../../tests/test_bstocks_data_plane.py)
+cover failure with a previously registered pair and the exact availability cut.
+
 The reference price must already be valid at its local receipt time,
 `observed_timestamp_ms - reference_receive_age_ms`. Equality is valid. A slow
 receiver clock can make this check fail. The REST scanner records a per-symbol

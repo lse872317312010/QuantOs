@@ -6,6 +6,7 @@ import polars as pl
 import pytest
 
 from bstocks_alpha import research
+from bstocks_alpha.quote_audit import audit_directory
 from bstocks_alpha.validation import MATCHED_EXIT_MS, CostModel, apply_cost_model
 
 MAX_MS = 2**63 - 1
@@ -121,3 +122,50 @@ def test_forward_order_check_reads_values_even_with_false_sorted_metadata(monkey
     monkeypatch.setattr(pl.DataFrame, "sort", lambda frame, *a, **kw: frame)
     with pytest.raises(ValueError, match="order"):
         research.forward_outcomes(quotes(clock), horizons_s=(1,))
+
+
+def _capture(symbols):
+    start = int(datetime(2026, 11, 2, 15, tzinfo=UTC).timestamp()) * 1000
+    return quotes([start, start + 1000, start + 1100], symbols).with_columns(
+        available_timestamp_ms=pl.col("observed_timestamp_ms"),
+        book_age_ms=pl.lit(0), reference_receive_age_ms=pl.lit(0), reference_lag_ms=pl.lit(0),
+        long_convergence_bps=pl.lit(-2.0), short_convergence_bps=pl.lit(8.0),
+        gross_convergence_edge_bps=pl.lit(8.0),
+    )
+
+
+@pytest.mark.parametrize(("symbol", "other"), [("001", "1"), ("True", "true"), (" A ", "A")])
+def test_csv_preserves_exact_symbol_identity_through_exit_selection(tmp_path, symbol, other):
+    raw = _capture([symbol, other, symbol])
+    path, target = tmp_path / "quotes.csv", tmp_path / "run"
+    raw.write_csv(path)
+    research.analyze_file(path, target, horizons_s=(1,), max_match_lag_ms=100)
+    signals = pl.read_parquet(target / "signals.parquet")
+    assert signals["symbol"].to_list() == [symbol, other, symbol]
+    assert audit_directory(target)["status"] == "unique_keys"
+    # The exact target belongs to another symbol. Only the later quote is eligible.
+    labels = pl.read_parquet(target / "forward_outcomes.parquet")
+    assert labels[MATCHED_EXIT_MS].to_list() == [raw["observed_timestamp_ms"][2], None, None]
+    assert labels["forward_trade_return_bps"][0] == pytest.approx(-300.0)
+
+
+@pytest.mark.parametrize("bad", [None, "", "  ", "\t\u2003"])
+def test_invalid_symbol_blocks_the_batch_even_if_the_quote_would_be_filtered(tmp_path, bad):
+    raw = _capture(["A", bad, "A"]).with_columns(book_age_ms=pl.Series([0, 5001, 0]))
+    with pytest.raises(ValueError, match="symbol"):
+        research.forward_outcomes(raw, horizons_s=(1,))
+    with pytest.raises(ValueError, match="symbol"):
+        research.prepare_signals(raw)
+    path, target = tmp_path / "quotes.csv", tmp_path / "run"
+    raw.write_csv(path)
+    with pytest.raises(ValueError, match="symbol"):
+        research.analyze_file(path, target, horizons_s=(1,))
+    assert not target.exists()
+
+
+def test_inferred_numeric_symbol_keys_cannot_be_recovered_by_casting_to_text():
+    collapsed = _capture([1, 1, 1])
+    with pytest.raises(ValueError, match="symbol"):
+        research.prepare_signals(collapsed)
+    with pytest.raises(ValueError, match="symbol"):
+        research.forward_outcomes(collapsed, horizons_s=(1,))
