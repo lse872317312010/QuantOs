@@ -12,7 +12,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from quantos.contracts import DecisionCandidate, DecisionState, RiskAssessment
-from quantos.learning import ForecastRegistration, HypothesisSpec
+from quantos.learning import ForecastRegistration, HypothesisSpec, KnowledgeKind
 from quantos.time import as_utc
 
 
@@ -87,8 +87,12 @@ class ForecastDraft:
             if len(matches) != 1:
                 raise ValueError("missing or ambiguous citation")
             item = matches[0]
+            # The source fixes the kind, the hypothesis chooses the role.
+            # Legacy providers without a kind can supply observations only.
+            source_kind = item.metadata.get("kind", KnowledgeKind.OBSERVATION.value)
             if (
-                link.available_at > candidate.as_of
+                source_kind != link.kind.value
+                or link.available_at > candidate.as_of
                 or item.available_at != link.available_at
                 or item.observed_at != link.published_at
                 or item.metadata.get("version_id") != link.content_sha256

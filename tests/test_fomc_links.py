@@ -136,11 +136,8 @@ def test_invalid_link_or_damaged_source_cannot_supply_an_observation(sample):
         evidence.resolve_fomc_link(archive, saved, as_of=AT)
 
 
-def test_reopen_hypothesis_link_without_the_candidate_or_paragraph_number(
-    sample,
-    tmp_path,
-    monkeypatch,
-):
+@pytest.fixture
+def reviewed_fomc(sample, tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "tools"))
     import probe_p3_registration as demo
 
@@ -160,6 +157,37 @@ def test_reopen_hypothesis_link_without_the_candidate_or_paragraph_number(
     hypothesis = replace(plan.hypothesis, registered_at=AT, evidence=(demo.LINK, link))
     draft = replace(plan, hypothesis=hypothesis)
     journal = ForecastJournal.create(tmp_path / "rehearsal.sqlite")
+    return archive, candidate, draft, journal, demo
+
+
+@pytest.mark.parametrize(("kind", "strip_kind"), [
+    ("INTERPRETATION", False),
+    ("STATISTICAL_ASSOCIATION", False),
+    ("CAUSAL_HYPOTHESIS", False),
+    ("CAUSAL_HYPOTHESIS", True),
+])
+def test_fomc_observation_cannot_be_relabelled_at_registration(reviewed_fomc, kind, strip_kind):
+    _, candidate, draft, journal, demo = reviewed_fomc
+    if strip_kind:
+        rows = tuple(
+            replace(row, metadata={k: v for k, v in row.metadata.items() if k != "kind"})
+            for row in candidate.evidence
+        )
+        candidate = replace(candidate, evidence=rows)
+    review = demo.fixture_review(draft, candidate, AT)
+    original, citation = draft.hypothesis.evidence
+    changed = replace(citation, kind=KnowledgeKind(kind))
+    relabelled = replace(draft, hypothesis=replace(draft.hypothesis, evidence=(original, changed)))
+    with pytest.raises(ValueError, match="citation provenance"):
+        relabelled.fingerprint(candidate)
+    with pytest.raises(ValueError, match="citation provenance"):
+        journal.register(relabelled, candidate, review)
+    assert journal.entries(draft.hypothesis.hypothesis_id) == ()
+
+
+def test_reopen_hypothesis_link_without_the_candidate_or_paragraph_number(reviewed_fomc):
+    archive, candidate, draft, journal, demo = reviewed_fomc
+    hypothesis = draft.hypothesis
     receipt = journal.register(draft, candidate, demo.fixture_review(draft, candidate, AT))
 
     (recovered,) = ForecastJournal(journal.path).entries(hypothesis.hypothesis_id)
