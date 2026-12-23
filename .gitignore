@@ -1,3 +1,11 @@
+# Expose only Python sources in the data package. Keep nested captures private.
+/src/quantos/data/**
+!/src/quantos/data/**/
+!/src/quantos/data/**/*.py
+!/src/quantos/data/**/*.pyi
+data/
+!/src/quantos/data/
+
 .venv/
 __pycache__/
 .pytest_cache/
@@ -6,4 +14,3 @@ __pycache__/
 .env
 .DS_Store
 *.parquet
-data/

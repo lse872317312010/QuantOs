@@ -18,12 +18,13 @@ def _json_default(value: Any) -> str:
     return str(value)
 
 
-def _parse_as_of(raw: str | None) -> datetime:
-    if raw is None:
-        return datetime.now(UTC)
-    parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+def _parse_as_of(raw: str) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected an ISO 8601 timestamp") from exc
     if parsed.tzinfo is None:
-        raise argparse.ArgumentTypeError("--as-of must include a timezone")
+        raise argparse.ArgumentTypeError("must include a timezone")
     return parsed
 
 
@@ -35,7 +36,7 @@ def _parser() -> argparse.ArgumentParser:
     subparsers.add_parser("sources", help="List registered data sources")
     subparsers.add_parser("instruments", help="List registered instruments")
     health_parser = subparsers.add_parser("health", help="Assess registered source freshness")
-    health_parser.add_argument("--as-of")
+    health_parser.add_argument("--as-of", type=_parse_as_of)
     return parser
 
 
@@ -50,7 +51,7 @@ def main() -> None:
     else:
         payload = [
             asdict(report)
-            for report in catalog_health(catalog, as_of=_parse_as_of(args.as_of))
+            for report in catalog_health(catalog, as_of=args.as_of or datetime.now(UTC))
         ]
 
     print(json.dumps(payload, indent=2, default=_json_default, sort_keys=True))
