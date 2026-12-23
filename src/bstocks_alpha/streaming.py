@@ -297,6 +297,25 @@ def _ws_proxy_from_env() -> dict[str, str | int]:
     }
 
 
+async def _close_streams(streams: Any) -> None:
+    """Finish closing the SDK session before propagating caller cancellation."""
+    try:
+        _transport_event("cleanup_requested", "-")
+    finally:
+        # The SDK removes the socket from its pool and closes the HTTP session
+        # only after the peer's close handshake. Do not abandon that work.
+        closing = asyncio.create_task(streams.close_connection(close_session=True))
+        cancelled = None
+        while not closing.done():
+            try:
+                await asyncio.shield(closing)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        closing.result()
+        if cancelled is not None:
+            raise cancelled
+
+
 async def collect_stream(
     *,
     csv_path: str,
@@ -475,9 +494,8 @@ async def collect_stream(
                 f"max_gross_edge={summary.max_gross_convergence_edge_bps:.2f}bps"
             )
     finally:
-        _transport_event("cleanup_requested", "-")
         try:
-            await streams.close_connection(close_session=True)
+            await _close_streams(streams)
         finally:
             # During SDK replacement, close can arrive in a later collection.
             forwarding_events = False

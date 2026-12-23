@@ -164,3 +164,97 @@ def test_only_the_confirmed_connection_can_keep_sampling(replace, monkeypatch, t
         rows = list(csv.DictReader(handle))
     assert {int(row["book_update_id"]) for row in rows} == ({42} if replace else {42, 43})
     assert {float(row["bid"]) for row in rows} == {99.0}
+
+
+def test_cancelling_shutdown_waits_for_sdk_cleanup(monkeypatch, tmp_path, capsys):
+    """Cancel after the peer sees our CLOSE but before it sends the reply."""
+    instrument = BStockInstrument("SPYBUSDT", "SPYB", "USDT", "TRADING", 2)
+    monkeypatch.setattr(streaming, "discover_bstocks", lambda **_: [instrument])
+    spot = streaming.Spot
+    clients = []
+    closing, reply = asyncio.Event(), asyncio.Event()
+
+    def client(*, config_ws_streams):
+        instance = spot(config_ws_streams=config_ws_streams)
+        clients.append(instance.websocket_streams)
+        return instance
+
+    monkeypatch.setattr(streaming, "Spot", client)
+
+    async def serve(request):
+        ws = web.WebSocketResponse(autoclose=False)
+        await ws.prepare(request)
+        active = []
+        async for message in ws:
+            data = message.json()
+            if data["method"] == "SUBSCRIBE":
+                active.extend(data["params"])
+                await ws.send_json({"id": data["id"], "result": None})
+                continue
+            await ws.send_json({"id": data["id"], "result": active})
+            await ws.send_json({"event": {"e": "serverShutdown"}})
+            break
+        message = await ws.receive()
+        assert message.type == web.WSMsgType.CLOSE
+        closing.set()
+        await reply.wait()
+        await ws.close()
+        return ws
+
+    async def run():
+        app = web.Application()
+        app.router.add_get("/stream", serve)
+        async with TestServer(app) as server, asyncio.timeout(10):
+            url = str(server.make_url("/stream")).replace("http:", "ws:")
+            monkeypatch.setenv("STREAM_URL", url)
+            task = asyncio.create_task(streaming.collect_stream(
+                csv_path=str(tmp_path / "samples.csv"), duration_seconds=30,
+                subscription_delay_seconds=0.25,
+            ))
+            try:
+                await closing.wait()
+                streams, = clients
+                session = streams.session
+                assert session is not None and not session.closed
+                task.cancel()
+                await asyncio.sleep(0)
+                task.cancel()
+                await asyncio.sleep(0)
+                reply.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert session.closed and not streams.connections
+            finally:
+                reply.set()
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                for streams in clients:
+                    if streams.session is not None:
+                        await streams.close_connection(close_session=True)
+
+    asyncio.run(run())
+    lines = capsys.readouterr().out.splitlines()
+    assert sum(line.startswith("ws_event=cleanup_requested ") for line in lines) == 1
+    assert not any(line.startswith("sample=") for line in lines)
+
+
+def test_cleanup_still_closes_the_session_if_logging_fails(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    instrument = BStockInstrument("SPYBUSDT", "SPYB", "USDT", "TRADING", 2)
+    monkeypatch.setattr(streaming, "discover_bstocks", lambda **_: [instrument])
+    streams = SimpleNamespace(
+        create_connection=AsyncMock(return_value=None), close_connection=AsyncMock(),
+    )
+    monkeypatch.setattr(streaming, "Spot", lambda **_: SimpleNamespace(websocket_streams=streams))
+
+    def log(event, *_):
+        if event == "cleanup_requested":
+            raise BrokenPipeError("output closed")
+
+    monkeypatch.setattr(streaming, "_transport_event", log)
+    with pytest.raises(BrokenPipeError):
+        asyncio.run(streaming.collect_stream(csv_path=str(tmp_path / "samples.csv")))
+    streams.close_connection.assert_awaited_once_with(close_session=True)
