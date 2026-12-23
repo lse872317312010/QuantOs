@@ -80,10 +80,15 @@ Check connection events and sample ages separately. Reports contain no raw messa
 
     bstocks-stream --symbols SPYBUSDT,NVDABUSDT --duration-seconds 600
 
-For one requested symbol, discovery queries its exchange metadata and verifies its external
-reference calculation. For multiple symbols it filters the trading list before querying the
-requested calculations. To allow a slower REST response, pass `--discovery-timeout-ms 12000`.
-The value applies to each discovery request; the sampling duration starts after subscription.
+Omitting `--symbols` selects all eligible pairs. An explicit empty list is an error.
+For one symbol, discovery requests that symbol's metadata. For several, it filters the
+trading list before querying the requested calculations. An external calculation must
+identify the same symbol. Duplicate candidates, missing requested symbols and a scan with
+no eligible pairs stop collection before WebSocket setup.
+
+Use `--discovery-timeout-ms 12000` to allow a slower REST response. This value applies
+to each discovery request. All durations and delays must be finite. Sampling duration
+starts after subscription.
 
 With an existing HTTP(S) gateway configured in `WSS_PROXY`, add `--use-wss-proxy` to pass
 that origin to the official SDK. This option supports origins without user information.

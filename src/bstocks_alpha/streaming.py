@@ -25,7 +25,7 @@ from .binance_market import public_spot_client
 from .dataset import append_snapshot_csv
 from .scanner import summarize
 from .snapshot import BasisObservation, _observation
-from .universe import BStockInstrument, discover_bstocks
+from .universe import BStockInstrument, discover_bstocks, normalize_symbols
 
 MAX_STREAMS_PER_CONNECTION = 1024
 DEFAULT_SUBSCRIPTION_DELAY_SECONDS = 0.30
@@ -228,13 +228,14 @@ def _select_instruments(
     instruments: list[BStockInstrument],
     symbols: set[str] | None,
 ) -> list[BStockInstrument]:
-    if not symbols:
-        return instruments
-    selected = [item for item in instruments if item.symbol in symbols]
-    missing = symbols - {item.symbol for item in selected}
-    if missing:
-        raise ValueError(f"Requested symbols are not discovered bStocks: {sorted(missing)}")
-    return selected
+    if symbols is not None:
+        instruments = [item for item in instruments if item.symbol in symbols]
+        missing = symbols - {item.symbol for item in instruments}
+        if missing:
+            raise ValueError(f"Requested symbols are not discovered bStocks: {sorted(missing)}")
+    if not instruments:
+        raise ValueError("No eligible bStocks discovered")
+    return instruments
 
 
 def _transport_event(event: str, connection_id: str, *_payload: Any) -> None:
@@ -272,15 +273,21 @@ async def collect_stream(
     subscription_delay_seconds: float = DEFAULT_SUBSCRIPTION_DELAY_SECONDS,
 ) -> None:
     """Collect synchronized bStocks book/reference snapshots from official Binance streams."""
-    if discovery_timeout_ms is not None and discovery_timeout_ms <= 0:
-        raise ValueError("discovery_timeout_ms must be positive")
-    if sample_seconds <= 0:
-        raise ValueError("sample_seconds must be positive")
-    if subscription_delay_seconds < 0.25:
+    if discovery_timeout_ms is not None and (
+        type(discovery_timeout_ms) is not int or discovery_timeout_ms <= 0
+    ):
+        raise ValueError("discovery_timeout_ms must be a positive integer")
+    if not math.isfinite(duration_seconds):
+        raise ValueError("duration_seconds must be finite")
+    if not math.isfinite(sample_seconds) or sample_seconds <= 0:
+        raise ValueError("sample_seconds must be finite and positive")
+    if not math.isfinite(subscription_delay_seconds) or subscription_delay_seconds < 0.25:
         raise ValueError("subscription_delay_seconds must be >= 0.25 to respect stream controls")
 
     ws_proxy = _ws_proxy_from_env() if use_wss_proxy else None
-    requested = {symbol.upper() for symbol in symbols} if symbols else None
+    requested = normalize_symbols(symbols)
+    if requested is not None and len(requested) * 2 > MAX_STREAMS_PER_CONNECTION:
+        raise ValueError("Requested symbols exceed Binance single-connection limit")
     print(f"discovery_started observed_at_utc={datetime.now(UTC).isoformat()}", flush=True)
     try:
         instruments = discover_bstocks(
@@ -398,12 +405,15 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    args = _parser().parse_args()
+    parser = _parser()
+    args = parser.parse_args()
     symbols = (
         {item.strip().upper() for item in args.symbols.split(",") if item.strip()}
-        if args.symbols
+        if args.symbols is not None
         else None
     )
+    if symbols is not None and not symbols:
+        parser.error("--symbols requires at least one symbol")
     asyncio.run(
         collect_stream(
             csv_path=args.csv,

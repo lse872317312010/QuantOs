@@ -42,6 +42,15 @@ def _candidate_symbols(
     return candidates
 
 
+def normalize_symbols(symbols: set[str] | None) -> set[str] | None:
+    """Only omission selects the full universe. An empty filter is never an opt-in."""
+    if symbols is None:
+        return None
+    if not symbols or any(not isinstance(s, str) or not s.strip() for s in symbols):
+        raise ValueError("symbols must contain nonempty names")
+    return {s.strip().upper() for s in symbols}
+
+
 def discover_bstocks(
     client: Spot | None = None,
     *,
@@ -49,24 +58,31 @@ def discover_bstocks(
     symbols: set[str] | None = None,
 ) -> list[BStockInstrument]:
     """Discover current Binance bStocks Spot pairs without a static allowlist."""
-    if symbols and len(symbols) == 1:
+    symbols = normalize_symbols(symbols)
+    if symbols is not None and len(symbols) == 1:
         info = exchange_info(symbol=next(iter(symbols)), client=client)
     else:
         info = exchange_info(client=client, symbol_status="TRADING")
     instruments: list[BStockInstrument] = []
+    seen: set[str] = set()
 
     for item in _candidate_symbols(info, quote_asset=quote_asset):
-        symbol = str(item["symbol"])
-        if symbols and symbol not in symbols:
+        symbol = item.get("symbol")
+        if not isinstance(symbol, str) or not symbol.strip():
             continue
+        if symbols is not None and symbol not in symbols:
+            continue
+        if symbol in seen:
+            raise ValueError("duplicate symbol in exchange metadata")
+        seen.add(symbol)
         try:
             calculation = reference_price_calculation(symbol, client=client)
         except BinanceError:
-            if symbols:
+            if symbols is not None:
                 raise
             continue
 
-        if calculation.get("calculationType") != "EXTERNAL":
+        if calculation.get("symbol") != symbol or calculation.get("calculationType") != "EXTERNAL":
             continue
 
         instruments.append(
