@@ -2,7 +2,30 @@ name: ci
 
 on:
   push:
+    paths-ignore:
+      - 'LICENSE'
+      - 'LICENSE.*'
+      - '*.md'
+      - '**/*.md'
+      - 'docs/**'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
+      - '.gitignore'
   pull_request:
+    paths-ignore:
+      - 'LICENSE'
+      - 'LICENSE.*'
+      - '*.md'
+      - '**/*.md'
+      - 'docs/**'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
+      - '.gitignore'
+  workflow_dispatch:
+
+concurrency:
+  group: ci-ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
   test:
