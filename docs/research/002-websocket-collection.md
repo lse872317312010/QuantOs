@@ -87,6 +87,10 @@ nothing. A log from a collector without this feature has **unknown** rejection c
 Each SDK callback has one outcome:
 
 - `accepted` replaces the current state for that feed. Multiple updates may precede a sample.
+- `unavailable` records a [reference price event](https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-streams.md#reference-price-streams)
+  with an explicit null price and a new, valid engine timestamp. Pairing stops for that
+  symbol until a valid price arrives with a strictly later engine timestamp. A late
+  replay cannot bridge the gap. An omitted price or timestamp is a missing field.
 - `duplicate` repeats a key and its quoted prices. `conflict` changes prices at the same key.
 - `out_of_order` has an older key. `missing_update_id` follows a numbered book without an ID.
 - `clock_rollback` precedes the previous receipt. `future_timestamp` is a reference valid
@@ -99,6 +103,13 @@ Each SDK callback has one outcome:
 Rejected updates preserve both the previous value and receipt time. These counts exclude
 messages lost before the callback or rejected by the SDK. They do not measure network loss.
 Check connection events and sample ages separately. Reports contain no raw messages.
+
+An unavailable reference leaves a gap in new paired rows. It does not rewrite earlier
+observations or insert a cancellation row. A CSV alone cannot explain an interval with
+no samples. Retain the callback log alongside it. Earlier versions counted null prices
+as missing fields and could continue pairing the previous price. Preserve those captures
+and mark affected windows unverified when the original events are unavailable.
+Run `pytest -q tests/test_stream_reference_gap.py` for the SDK decoder and recovery checks.
 
 ## Run
 
