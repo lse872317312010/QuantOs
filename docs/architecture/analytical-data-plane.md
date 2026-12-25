@@ -251,6 +251,28 @@ with readable schema, damaged footer metadata and a truncated file. A successful
 verify unrequested columns or detect every change to otherwise readable data. Unclassified
 engine failures and interruptions still propagate.
 
+### Check a specific instrument
+
+`quantos-data health` reports freshness per registered source. The latest book and the latest
+reference can belong to different instruments. To check both for one instrument in an existing
+local catalog, name each expected source explicitly:
+
+```bash
+quantos-data --catalog data/quantos.duckdb health --instrument SPYBUSDT.BINANCE \
+  --source binance.bstocks.book --source binance.bstocks.reference
+```
+
+- `--instrument` matches one exact text value in the `instrument_id` column and labels each report
+  in `metadata.instrument_id`. A missing column, non-text ID or absent observation gives
+  `UNAVAILABLE`. Without `--source`, the check covers only registered sources.
+- With either selector, exit 0 requires every requested source to report `HEALTHY`.
+  An unregistered source named by `--source` gives `UNAVAILABLE`. A failed check, an empty
+  catalog or an unreadable database exits 1. Health opens the catalog read-only. Invalid
+  arguments exit 2. Without selectors, read the states in the report even on exit 0.
+- Use `--as-of` with a timezone for replay. Freshness follows the registered intervals.
+  A source without an expected interval has no age limit. This checks event age only.
+  It cannot establish active connections, uninterrupted coverage or a matched capture sequence.
+
 ## Multi-source snapshots
 
 `SnapshotBuilder` combines the most recent valid row from each configured source at the same

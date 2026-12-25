@@ -95,3 +95,166 @@ def test_invalid_health_cutoff_fails_before_opening_catalog(tmp_path, monkeypatc
     assert exc.value.code == 2
     assert "--as-of" in capsys.readouterr().err
     assert not path.exists()
+
+
+def _health_cli(monkeypatch, capsys, path, *options, status=0):
+    args = ["quantos-data", "--catalog", str(path), "health", *options]
+    monkeypatch.setattr(sys, "argv", args)
+    if status:
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == status
+    else:
+        main()
+    return capsys.readouterr()
+
+
+def test_health_tracks_each_instrument_even_if_both_sources_look_fresh(
+    tmp_path, monkeypatch, capsys,
+):
+    from bstocks_alpha.data_plane import BOOK_SOURCE_ID, REFERENCE_SOURCE_ID, register_basis_csv
+
+    cutoff = datetime(2026, 12, 24, tzinfo=UTC)
+    millis = int(cutoff.timestamp() * 1000)
+    capture = tmp_path / "pair.csv"
+    capture.write_text(
+        "observed_timestamp_ms,symbol,base_asset,inferred_underlying_ticker,bid,ask,mid,"
+        "spread_bps,reference_price,reference_timestamp_ms,reference_lag_ms,"
+        "external_calculation_id,book_age_ms,reference_receive_age_ms,book_update_id\n"
+        f"{millis},AAABUSDT,AAAB,AAA,10,12,11,1,11,{millis - 5000},5000,1,0,0,42\n"
+        f"{millis},BBBBUSDT,BBBB,BBB,10,12,11,1,11,{millis},0,1,5000,0,43\n"
+    )
+    catalog = AnalyticalCatalog(tmp_path / "pair.duckdb")
+    register_basis_csv(catalog, capture, output_dir=tmp_path / "pq")
+    at = ("--as-of", cutoff.isoformat())
+
+    def statuses(*options, status=0):
+        result = _health_cli(monkeypatch, capsys, catalog.path, *at, *options, status=status)
+        return {row["source_id"]: row["state"] for row in json.loads(result.out)}
+
+    both = {BOOK_SOURCE_ID: "HEALTHY", REFERENCE_SOURCE_ID: "HEALTHY"}
+    assert statuses() == both
+    target = ("--instrument", "AAABUSDT.BINANCE")
+    pair = ("--source", BOOK_SOURCE_ID, "--source", REFERENCE_SOURCE_ID)
+    assert statuses(*target, *pair, status=1) != both
+    failure = _health_cli(
+        monkeypatch, capsys, catalog.path, *at, *target, "--instrument", "BBBBUSDT.BINANCE",
+        "--source", REFERENCE_SOURCE_ID, status=2,
+    )
+    assert "--instrument" in failure.err and not failure.out
+    assert statuses("--instrument", "AAABUSDT.BINANCE", status=1) == {
+        BOOK_SOURCE_ID: "HEALTHY", REFERENCE_SOURCE_ID: "STALE",
+    }
+    assert statuses("--instrument", "BBBBUSDT.BINANCE", status=1) == {
+        BOOK_SOURCE_ID: "STALE", REFERENCE_SOURCE_ID: "HEALTHY",
+    }
+    assert statuses("--instrument", "AAABUSDT.BINANCE", "--source", BOOK_SOURCE_ID) == {
+        BOOK_SOURCE_ID: "HEALTHY",
+    }
+    assert statuses("--instrument", "aaabusdt.binance", status=1) == {
+        BOOK_SOURCE_ID: "UNAVAILABLE", REFERENCE_SOURCE_ID: "UNAVAILABLE",
+    }
+    assert statuses(
+        "--instrument", "AAABUSDT.BINANCE", "--source", BOOK_SOURCE_ID,
+        "--source", "missing", status=1,
+    ) == {BOOK_SOURCE_ID: "HEALTHY", "missing": "UNAVAILABLE"}
+
+
+def test_instrument_health_uses_visible_exact_text_ids_and_source_clocks(
+    tmp_path, monkeypatch, capsys,
+):
+    when = datetime(2026, 11, 1, 6, tzinfo=UTC)
+    catalog = AnalyticalCatalog(tmp_path / "text.duckdb")
+    path = tmp_path / "events.parquet"
+    with duckdb.connect() as db:
+        db.sql(
+            "SELECT '001' AS instrument_id, ? AS ts_event, ? AS ts_received",
+            params=[when - timedelta(seconds=3), when],
+        ).write_parquet(str(path))
+    catalog.register_source(
+        DataSource("s", "test", "events", "parquet", expected_interval_s=1.0),
+        parquet_path=path,
+    )
+    options = ("--instrument", "001", "--as-of")
+
+    def read(at, status):
+        result = _health_cli(
+            monkeypatch, capsys, catalog.path, *options, at, status=status,
+        )
+        report, = json.loads(result.out)
+        assert report["metadata"]["instrument_id"] == "001"
+        return report["state"]
+
+    assert read("2026-11-01T01:59:59.999999-04:00", 1) == "UNAVAILABLE"
+    assert read("2026-11-01T01:00:00-05:00", 0) == "HEALTHY"
+    assert read("2026-11-01T01:00:00.000001-05:00", 1) == "STALE"
+    report, = catalog_health(catalog, as_of=when, instrument_id="1")
+    assert report.state is DataQualityState.UNAVAILABLE
+    path.unlink()
+    assert read(when.isoformat(), 1) == "UNAVAILABLE"
+
+
+@pytest.mark.parametrize("projection", ["", "1 AS instrument_id,"])
+def test_instrument_health_rejects_missing_or_nontext_identifier(tmp_path, projection):
+    when = datetime(2026, 12, 24, tzinfo=UTC)
+    path = tmp_path / "events.parquet"
+    with duckdb.connect() as db:
+        db.sql(
+            f"SELECT {projection} ? AS ts_event, ? AS ts_received", params=[when, when],
+        ).write_parquet(str(path))
+    catalog = AnalyticalCatalog(tmp_path / "data.duckdb")
+    catalog.register_source(
+        DataSource("s", "test", "prices", "parquet", expected_interval_s=1.0),
+        parquet_path=path,
+    )
+    report, = catalog_health(catalog, as_of=when, instrument_id="001")
+    assert report.state is DataQualityState.UNAVAILABLE
+
+
+def test_health_does_not_create_catalog_or_initialize_unrelated_file(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "absent" / "missing.duckdb"
+    failure = _health_cli(monkeypatch, capsys, path, status=1)
+    assert not path.parent.exists()
+    assert failure.err and not failure.out
+    other = tmp_path / "unrelated.duckdb"
+    with duckdb.connect(str(other)) as db:
+        db.execute("CREATE TABLE other (n INT)")
+    before = other.read_bytes()
+    failure = _health_cli(monkeypatch, capsys, other, "--instrument", "AAA", status=1)
+    assert failure.err and not failure.out and str(other) not in failure.err
+    assert other.read_bytes() == before
+
+
+def test_scoped_health_cannot_pass_with_no_sources(tmp_path, monkeypatch, capsys):
+    catalog = AnalyticalCatalog(tmp_path / "empty.duckdb")
+    failure = _health_cli(monkeypatch, capsys, catalog.path, "--instrument", "AAA", status=1)
+    assert json.loads(failure.out) == [] and failure.err
+    source = _health_cli(monkeypatch, capsys, catalog.path, "--source", "missing", status=1)
+    report, = json.loads(source.out)
+    assert report["source_id"] == "missing" and report["state"] == "UNAVAILABLE"
+
+
+def test_bad_source_metadata_cannot_hide_another_requested_source(tmp_path, monkeypatch, capsys):
+    catalog = AnalyticalCatalog(tmp_path / "invalid.duckdb")
+    catalog.register_source(DataSource("broken", "test", "prices", "parquet"))
+    with catalog.connection() as db:
+        db.execute("UPDATE quantos_sources SET metadata_json = '[]'")
+    result = _health_cli(
+        monkeypatch, capsys, catalog.path, "--source", "broken", "--source", "missing", status=1,
+    )
+    assert [(row["source_id"], row["state"]) for row in json.loads(result.out)] == [
+        ("broken", "UNAVAILABLE"), ("missing", "UNAVAILABLE"),
+    ]
+    assert not result.err
+
+
+@pytest.mark.parametrize("option,value", [
+    ("--instrument", "  "), ("--source", ""), ("--as-of", "2026-11-01T01:00:00"),
+    ("--as-of", "0001-01-01T00:00:00+10:00"),
+])
+def test_health_scope_validated_before_opening_any_file(
+    tmp_path, monkeypatch, capsys, option, value,
+):
+    path = tmp_path / "absent.duckdb"
+    result = _health_cli(monkeypatch, capsys, path, option, value, status=2)
+    assert option in result.err and not path.exists()
