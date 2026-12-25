@@ -117,14 +117,20 @@ def _verified_parquet(registration: RegisteredSource) -> Iterator[None]:
 class AnalyticalCatalog:
     """Small local catalog; DuckDB supplies the query/storage engine."""
 
-    def __init__(self, path: str | Path = "data/quantos.duckdb") -> None:
+    def __init__(
+        self, path: str | Path = "data/quantos.duckdb", *, read_only: bool = False,
+    ) -> None:
+        self._read_only = read_only
         self.path = str(path)
         self._file: tuple[Path, Path, os.stat_result] | None = None
-        parent = Path(self.path).parent
-        if self.path != ":memory:":
-            parent.mkdir(parents=True, exist_ok=True)
+        if read_only:
+            if not Path(self.path).is_file():
+                raise SourceAvailabilityError("expected an existing local catalog file")
+        elif self.path != ":memory:":
+            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         with self.connection() as con:
-            self._ensure_schema(con)
+            if not read_only:
+                self._ensure_schema(con)
             # Bind to the file DuckDB opened, leaving its in-memory names intact.
             (filename,) = con.execute(
                 "SELECT path FROM system.main.duckdb_databases() "
@@ -163,7 +169,7 @@ class AnalyticalCatalog:
             return
         # Reopening a missing database would silently create a new one.
         self._check_file()
-        con = duckdb.connect(self.path)
+        con = duckdb.connect(self.path, read_only=self._read_only)
         try:
             con.execute("SET TimeZone = 'UTC'")
             yield con
@@ -330,6 +336,7 @@ class AnalyticalCatalog:
         columns: tuple[str, ...] | None = None,
         limit: int = 1,
         registration: RegisteredSource | None = None,
+        require_text_instrument: bool = False,
     ) -> list[dict[str, Any]]:
         """Return the latest event versions already available by the requested instant."""
         if as_of.utcoffset() is None:
@@ -340,6 +347,8 @@ class AnalyticalCatalog:
         self._require_identifier(timestamp_column)
         if instrument_column is not None:
             self._require_identifier(instrument_column)
+        if require_text_instrument and instrument_id is None:
+            raise ValueError("an exact instrument_id is required")
         if instrument_id is not None and instrument_column is None:
             raise ValueError("instrument_column is required when instrument_id is supplied")
 
@@ -389,6 +398,9 @@ class AnalyticalCatalog:
                 raise SourceAvailabilityError(
                     f"{source_id} is missing requested fields: {', '.join(missing)}"
                 )
+            # A numeric key could make DuckDB coerce a text ID like "001" to 1.
+            if require_text_instrument and schema.get(instrument_column) != "VARCHAR":
+                raise SourceAvailabilityError(f"{source_id} needs a text instrument column")
             order = [f"{timestamp_column} DESC", f"{availability} DESC"]
             if sequence is not None:
                 self._require_identifier(sequence)
