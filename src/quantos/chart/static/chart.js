@@ -26,6 +26,7 @@ const pct = n => (n > 0 ? "+" : "") + n.toFixed(3) + "%";
 let {symbol, initial: interval} = document.documentElement.dataset;
 let rows = [], precision = 2, inspected = null;
 let source, revision, retryTimer, deadline, lastArrival, snapshotAt, attempts = 0;
+let requiresRefresh = false;
 let replayJob, report, equity;
 const base = () => symbol.slice(0, -4);
 const price = value => fmt(value, precision);
@@ -174,6 +175,7 @@ function stop() {
 function failed(message, retryable = true) {
   stop();
   const retry = retryable && attempts < 4;
+  requiresRefresh = !retry;
   const delay = 2 ** attempts;
   showStatus(retry ? "重新同步中" : "行情中断", "error");
   set("sync", message + (retry ? ` · ${delay} 秒后重试` : " · 请重新同步"));
@@ -186,6 +188,8 @@ function failed(message, retryable = true) {
 }
 
 function connect() {
+  // Visibility and OS network events must not bypass a refusal or a retry cap.
+  if (requiresRefresh) return;
   stop();
   if (document.hidden) {
     showStatus("已暂停", "idle");
@@ -225,6 +229,7 @@ function selectPair(nextSymbol, nextInterval) {
   symbol = nextSymbol;
   interval = nextInterval;
   attempts = 0;
+  requiresRefresh = false;
   rows = [];
   inspected = null;
   candles.setData([]);
@@ -265,7 +270,7 @@ for (const button of $("shortcuts").children) {
 for (const button of $("periods").children) {
   button.onclick = () => selectPair(symbol, button.dataset.interval);
 }
-$("refresh").onclick = () => { attempts = 0; connect(); };
+$("refresh").onclick = () => { requiresRefresh = false; attempts = 0; connect(); };
 $("latest").onclick = () => chart.timeScale().scrollToRealTime();
 $("expand").onclick = () => {
   const expanded = $("plot").classList.toggle("expanded");
@@ -279,5 +284,11 @@ document.addEventListener("keydown", e => {
 document.addEventListener("visibilitychange", connect);
 window.addEventListener("pagehide", stop);
 window.addEventListener("pageshow", e => { if (e.persisted) connect(); });
-window.addEventListener("online", () => { attempts = 0; connect(); });
-window.addEventListener("offline", () => failed("网络离线", false));
+window.addEventListener("online", connect);
+window.addEventListener("offline", () => {
+  if (requiresRefresh) return;
+  stop();
+  showStatus("网络离线", "error");
+  set("sync", "网络恢复后重新同步");
+  if (!rows.length) set("message", "网络离线");
+});

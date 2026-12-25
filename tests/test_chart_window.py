@@ -35,9 +35,16 @@ def test_utc_keys_live_totals_and_finality(interval):
     view = Window("BTCUSDT", interval, [old, current])
     original = view.snapshot()
     span = PERIODS_MS[interval]
-    assert original["wait_ms"] == span - 50 + 15_000
+    assert original["wait_ms"] == span - 75 + 15_000
     assert [r["time"] for r in original["bars"]] == [old.open_ms // 1000, current.open_ms // 1000]
-    more = replace(current, high=113, close=111, volume=7, as_of_ms=current.as_of_ms + 1)
+    more = replace(
+        current,
+        high=113,
+        close=111,
+        volume=7,
+        as_of_ms=current.as_of_ms + 1,
+        received_ms=current.received_ms + 1,
+    )
     tick = view.apply(more)
     assert tick["wait_ms"] == original["wait_ms"] - 1
     assert view.apply(more) is None
@@ -51,12 +58,20 @@ def test_utc_keys_live_totals_and_finality(interval):
     assert view.rows == [old, more]
     final = replace(more, closed=True, as_of_ms=more.close_ms, received_ms=more.close_ms + 1)
     seal = view.apply(final)
-    assert seal["wait_ms"] == span + 1 + 15_000
+    assert seal["wait_ms"] == span + 15_000
     assert seal["id"] != tick["id"] and seal["bar"]["closed"] and len(view.rows) == 2
     assert view.apply(final) is None and view.apply(more) is None
     next_tick = view.apply(candle(3, final=False, interval=interval))
     assert next_tick["wait_ms"] == original["wait_ms"]
     assert next_tick["id"] == seal["id"] and len(view.rows) == 3
+
+
+def test_final_deadline_accounts_for_late_delivery():
+    current = candle(2, final=False)
+    due = current.close_ms + 1 + 15_000
+    for received in (current.as_of_ms, current.as_of_ms + 45_000, due, due + 60_000):
+        view = Window("BTCUSDT", "1m", [replace(current, received_ms=received)])
+        assert view.wait_ms == max(0, due - received)
 
 
 def test_window_tracks_closed_prefix_and_cannot_rewrite_prior_final():

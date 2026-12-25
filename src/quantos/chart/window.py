@@ -45,7 +45,8 @@ class Window:
         """A quiet instrument may publish nothing until the next UTC candle final."""
         last = self.rows[-1]
         due = last.close_ms + 1 + (PERIODS_MS[last.interval] if last.closed else 0)
-        return max(0, due - last.as_of_ms) + 15_000
+        # A delayed packet cannot buy another full interval for an overdue final.
+        return max(0, due + 15_000 - max(last.as_of_ms, last.received_ms))
 
     def _event(self, kind: str, **data) -> dict:
         return {

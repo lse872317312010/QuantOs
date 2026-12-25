@@ -5,6 +5,8 @@ import re
 import time
 from collections.abc import AsyncIterator, Callable
 
+from aiohttp import ClientSession, TraceConfig
+from binance_common.errors import ClientError as BinanceClientError
 from binance_common.utils import send_request
 from binance_sdk_spot.rest_api.models import KlinesIntervalEnum
 from binance_sdk_spot.spot import ConfigurationWebSocketStreams, Spot
@@ -121,6 +123,13 @@ async def updates(
     stopped: asyncio.Future[Exception] = loop.create_future()
     inbox: asyncio.Queue[Candle] = asyncio.Queue(maxsize=8)
     last_wire = loop.time()
+    rejected = False
+
+    async def handshake(_session, _context, end):
+        # SDK 14/15 log failed handshakes and return None for both a temporary
+        # network loss and a refused subscription. Keep only the HTTP decision.
+        nonlocal rejected
+        rejected = 400 <= end.response.status < 500
 
     def failure(*_args) -> None:
         if not stopped.done():
@@ -159,7 +168,12 @@ async def updates(
 
     try:
         async with asyncio.timeout(_STARTUP_SECONDS):
+            trace = TraceConfig()
+            trace.on_request_end.append(handshake)
+            streams.session = ClientSession(trace_configs=[trace])
             connection = await streams.create_connection()
+            if rejected:
+                raise BinanceClientError("Binance 拒绝建立 K 线连接")
             if connection is None or len(connection.connections) != 1:
                 raise ConnectionError("无法连接 Binance K 线")
             socket = connection.connections[0]

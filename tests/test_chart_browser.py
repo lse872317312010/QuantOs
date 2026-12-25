@@ -7,6 +7,7 @@ from time import time_ns
 
 import pytest
 from aiohttp.test_utils import TestServer
+from binance_common.errors import BadRequestError, UnauthorizedError
 
 from quantos.chart import server
 from quantos.chart.candles import Candle
@@ -78,6 +79,40 @@ def test_chart_revises_ohlcv_and_retires_simulation(monkeypatch):
             await page.locator("#result").wait_for(state="hidden")
             assert await page.evaluate("markers.markers().length") == 0
             assert not errors
+            await chromium_app.close()
+
+    asyncio.run(exercise())
+
+
+def test_refusal_survives_page_and_network_events_until_manual_retry(monkeypatch):
+    browser = pytest.importorskip("playwright.async_api")
+    chromium = shutil.which("chromium")
+    if not chromium:
+        pytest.skip("Requires a locally installed Chromium")
+    calls = []
+
+    def reject(*args):
+        calls.append(args)
+        raise UnauthorizedError() if len(calls) == 1 else BadRequestError()
+
+    monkeypatch.setattr(server, "history", reject)
+
+    async def exercise():
+        async with TestServer(server.create_app()) as app, browser.async_playwright() as pw:
+            chromium_app = await pw.chromium.launch(executable_path=chromium)
+            page = await chromium_app.new_page()
+            await page.goto(str(app.make_url("/")))
+            detail = browser.expect(page.locator("#sync"))
+            await detail.to_contain_text("停止自动重试")
+            await page.evaluate("""() => {
+                window.dispatchEvent(new Event("offline"));
+                window.dispatchEvent(new Event("online"));
+                document.dispatchEvent(new Event("visibilitychange"));
+            }""")
+            await detail.to_contain_text("停止自动重试")
+            await page.locator("#refresh").click()
+            await detail.to_contain_text("核对现货交易对")
+            assert len(calls) == 2
             await chromium_app.close()
 
     asyncio.run(exercise())

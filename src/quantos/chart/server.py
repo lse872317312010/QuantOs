@@ -8,14 +8,8 @@ import re
 from contextlib import aclosing
 from pathlib import Path
 
-from aiohttp import ClientError, web
-from binance_common.errors import (
-    BadRequestError,
-    ForbiddenError,
-    RateLimitBanError,
-    TooManyRequestsError,
-)
-from binance_common.errors import Error as BinanceError
+from aiohttp import ClientError, ClientResponseError, web
+from binance_common import errors as spot_errors
 
 from bstocks_alpha.klines import history, updates
 from bstocks_alpha.streaming import _ws_proxy_from_env
@@ -29,6 +23,16 @@ STATIC = Path(__file__).with_name("static")
 MAX_STREAMS = 4
 _FIT = {"fast", "slow", "cash", "units", "fee_bps", "slip_bps"}
 _LOG = logging.getLogger(__name__)
+# The REST SDK uses status_code for an exchange code, not the HTTP status.
+# Unknown 4xx responses (including 451) become ClientError without a status.
+_REJECTED = (
+    spot_errors.UnauthorizedError,
+    spot_errors.ForbiddenError,
+    spot_errors.NotFoundError,
+    spot_errors.RateLimitBanError,
+    spot_errors.TooManyRequestsError,
+    spot_errors.ClientError,
+)
 
 
 @web.middleware
@@ -99,10 +103,12 @@ class _Desk:
                     old_id = view.revision
                     event = view.apply(candle)
                     if event is not None:
-                        deadline.reschedule(loop.time() + view.wait_ms / 1000)
                         if view.revision != old_id:
                             del self.windows[old_id]
                             self.windows[view.revision] = view
+                        if not view.wait_ms:
+                            raise TimeoutError("overdue final")
+                        deadline.reschedule(loop.time() + view.wait_ms / 1000)
                         await _send(response, event)
             raise ConnectionError("stream ended")
         finally:
@@ -131,6 +137,8 @@ class _Desk:
             async with asyncio.timeout(16):
                 rows = await _worker(self.loading, history, symbol, interval, HISTORY)
             view = Window(symbol, interval, rows)
+            if not view.wait_ms:
+                raise TimeoutError("outdated history")
             self.windows[view.revision] = view
             await _send(response, view.snapshot())
 
@@ -140,7 +148,7 @@ class _Desk:
             feed = updates(symbol, interval, use_wss_proxy=self.proxy, on_stop=retire)
             async with aclosing(feed) as source:
                 await self._follow(view, source, response)
-        except (OSError, ClientError, BinanceError, ValueError, RuntimeError) as exc:
+        except (OSError, ClientError, spot_errors.Error, ValueError, RuntimeError) as exc:
             # Never return SDK diagnostics, network settings or upstream bodies.
             _LOG.warning("Chart feed stopped (%s)", type(exc).__name__)
             if request.transport is not None and not request.transport.is_closing():
@@ -150,10 +158,12 @@ class _Desk:
                     else "行情流中断或数据不连续，需重新同步"
                 )
                 retryable = True
-                if isinstance(exc, (RateLimitBanError, TooManyRequestsError, ForbiddenError)):
-                    message, retryable = "币安限制了行情访问，已停止自动重试", False
-                elif isinstance(exc, BadRequestError):
+                if isinstance(exc, spot_errors.BadRequestError):
                     message, retryable = "币安未接受查询，请核对现货交易对", False
+                elif isinstance(exc, _REJECTED) or (
+                    isinstance(exc, ClientResponseError) and 400 <= exc.status < 500
+                ):
+                    message, retryable = "币安限制了行情访问，已停止自动重试", False
                 await _send(response, {"kind": "error", "message": message, "retryable": retryable})
         finally:
             if view is not None:

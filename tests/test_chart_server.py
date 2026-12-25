@@ -4,10 +4,13 @@ import asyncio
 import hashlib
 import json
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
+import requests
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from binance_common.errors import BadRequestError, RateLimitBanError, TooManyRequestsError
+from binance_sdk_spot import spot
 
 from quantos.chart import server
 from quantos.chart.candles import Candle
@@ -142,7 +145,7 @@ def test_same_bar_updates_preserve_replay_but_utc_finals_expire_it(monkeypatch):
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("reason", ["revision", "timeout"])
+@pytest.mark.parametrize("reason", ["revision", "timeout", "late-tick", "late-final"])
 def test_disputed_or_timed_out_view_cannot_be_replayed(monkeypatch, reason):
     async def exercise():
         draining, release = asyncio.Event(), asyncio.Event()
@@ -151,6 +154,16 @@ def test_disputed_or_timed_out_view_cannot_be_replayed(monkeypatch, reason):
             try:
                 if reason == "timeout":
                     await asyncio.Event().wait()
+                if reason.startswith("late-"):
+                    last = history("BTCUSDT", "1m", 300)[-1]
+                    final = reason == "late-final"
+                    yield replace(
+                        last,
+                        closed=final,
+                        as_of_ms=300_002 if final else 241_200,
+                        received_ms=375_001,
+                    )
+                    pytest.fail("obsolete event was not rejected")
                 prior = history("BTCUSDT", "1m", 300)[-2]
                 yield replace(prior, close=99, as_of_ms=241_090)
             finally:
@@ -177,20 +190,70 @@ def test_disputed_or_timed_out_view_cannot_be_replayed(monkeypatch, reason):
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize(
-    "failure", [BadRequestError, RateLimitBanError, TooManyRequestsError, OSError]
-)
-def test_api_errors_are_sanitized_and_retry_policy_is_explicit(monkeypatch, failure):
-    def fail(*args):
-        raise failure("private-network-detail")
+def test_already_overdue_rest_snapshot_never_opens_replay_or_websocket(monkeypatch):
+    bars = history("BTCUSDT", "1m", 300)
+    bars[-1] = replace(bars[-1], received_ms=315_001)
+    monkeypatch.setattr(server, "history", lambda *args: bars)
+    monkeypatch.setattr(server, "updates", lambda *a, **kw: pytest.fail("stale history"))
 
-    monkeypatch.setattr(server, "history", fail)
+    async def exercise():
+        async with TestClient(TestServer(server.create_app())) as client:
+            feed = await client.get(STREAM)
+            error = await read_event(feed)
+            assert error["kind"] == "error" and error["retryable"] and "id" not in error
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 418, 429, 451, 503, None])
+def test_api_errors_are_sanitized_and_retry_policy_is_explicit(monkeypatch, status):
+    calls = []
+
+    def fail(session, method, url, headers, **kwargs):
+        assert method == "GET" and not headers.get("X-MBX-APIKEY")
+        calls.append(url)
+        if status is None:
+            raise OSError("private-network-detail")
+        return SimpleNamespace(
+            status_code=status,
+            headers={"Content-Type": "application/json"},
+            json=lambda: {"code": -1000, "msg": "private-network-detail"},
+        )
+
+    monkeypatch.setattr(requests.Session, "request", fail)
 
     async def exercise():
         async with TestClient(TestServer(server.create_app())) as client:
             feed = await client.get(STREAM)
             error = await read_event(feed)
             assert error["kind"] == "error" and "private-network-detail" not in str(error)
-            assert error["retryable"] is (failure is OSError)
+            assert error["retryable"] is (status in (503, None))
+            assert len(calls) == 1
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("status", [403, 429, 451, 503])
+def test_ws_handshake_rejections_stop_retries_without_hiding_server_outages(monkeypatch, status):
+    async def refuse(request):
+        return web.Response(status=status, text="upstream-detail")
+
+    async def exercise():
+        app = web.Application()
+        app.router.add_get("/stream", refuse)
+        async with (
+            TestServer(app) as exchange,
+            TestClient(TestServer(server.create_app())) as client,
+        ):
+            url = str(exchange.make_url("/stream")).replace("http:", "ws:")
+            monkeypatch.setattr(spot, "SPOT_WS_STREAMS_PROD_URL", url)
+            monkeypatch.setattr(server, "history", history)
+            feed = await client.get(STREAM)
+            snapshot = await read_event(feed)
+            error = await read_event(feed)
+            assert error["kind"] == "error" and "upstream-detail" not in str(error)
+            assert error["retryable"] is (status == 503)
+            body = PARAMS | {"id": snapshot["id"]}
+            assert (await client.post(REPLAY, json=body)).status == 409
 
     asyncio.run(exercise())
