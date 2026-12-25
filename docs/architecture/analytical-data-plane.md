@@ -123,6 +123,26 @@ not an integer in that range or the two clocks differ. Use a fresh file with
 explicit availability instead. Existing files are unchanged. Rebuild suspect
 catalogs and research outputs from original CSV bytes in a new directory.
 
+### Resuming CSV capture
+
+The [CSV writer](../../src/bstocks_alpha/dataset.py) locks the local capture while
+checking the header and appending a batch. Two cooperating collectors starting at
+once share one header. A new file uses CRLF. Existing captures keep their LF or
+CRLF terminator. Keep one collector per file for unambiguous provenance. The
+lock does not deduplicate samples or join the update sequences of different runs.
+Use a regular local file. A writer that cannot acquire the lock within one second
+fails so a stuck writer cannot indefinitely block collection.
+
+The collector rejects text fields with embedded CR or LF or over the CSV reader
+size limit before writing a batch. An unterminated final row, invalid quoting,
+the wrong column count, a repeated final header, or a final line ending that
+differs from the header stops the append. Preserve the file and restart in a
+fresh path. Close all writers before rotating the file or importing it.
+
+The [append checks](../../tests/test_dataset.py) cover the header and tail only.
+They cannot validate every value or earlier row, detect a missing complete sample
+or guarantee survival of a power loss. A failed write can leave partial output.
+
 ## Source registry
 
 `AnalyticalCatalog` stores:
