@@ -888,3 +888,29 @@ def test_receipt_age_cannot_put_the_book_before_the_epoch(tmp_path):
     assert [r.state for r in catalog_health(catalog, as_of=cutoff)] == [
         DataQualityState.UNAVAILABLE, DataQualityState.UNAVAILABLE,
     ]
+
+
+@pytest.mark.parametrize(("raw", "output"), [
+    ("symbol=Y", "quotes"),
+    ("instrument_id=Y.BINANCE", "quotes"),
+    ("bid=900", "quotes"),
+    ("input", "instrument_id=Y.BINANCE"),
+    ("input", "ts_event=2000-01-01"),
+    ("input", "bid=900/reference_price=901"),
+])
+def test_hive_directories_cannot_change_verified_instruments_or_quotes(tmp_path, raw, output):
+    path = tmp_path / raw / "capture.csv"
+    path.parent.mkdir(parents=True)
+    write_capture(path, 10)
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    register_basis_csv(catalog, path, output_dir=tmp_path / output)
+    assert [i.instrument_id for i in catalog.list_instruments()] == ["X.BINANCE"]
+    at = datetime.fromtimestamp(CAPTURE_MS / 1000, UTC)
+    for key, field, price in (
+        (BOOK_SOURCE_ID, "bid", 10), (REFERENCE_SOURCE_ID, "reference_price", 11),
+    ):
+        rows = catalog.query_as_of(
+            key, as_of=at, timestamp_column="ts_event", instrument_column="instrument_id",
+            instrument_id="X.BINANCE", columns=("instrument_id", field),
+        )
+        assert rows == [{"instrument_id": "X.BINANCE", field: price}]
