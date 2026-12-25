@@ -42,7 +42,7 @@ class _BookState:
 
 @dataclass(frozen=True, slots=True)
 class _ReferenceState:
-    price: float
+    price: float | None
     valid_timestamp_ms: int
     received_timestamp_ms: int
 
@@ -165,9 +165,16 @@ class LiveBasisState:
             return "symbol_mismatch"
         try:
             in_order = _record_receipt(self._reference_clocks, key, received)
-            if price is None or valid_at is None:
+            if valid_at is None:
                 return "missing_field"
-            price, valid_at = _price(price), _sequence(valid_at)
+            if price is None:
+                # SDK models default omitted fields to None. Only an explicit
+                # null means there is no reference price at this event time.
+                if not hasattr(data, "r") or "r" not in getattr(data, "model_fields_set", ("r",)):
+                    return "missing_field"
+            else:
+                price = _price(price)
+            valid_at = _sequence(valid_at)
         except (ValueError, TypeError, OverflowError):
             return "invalid_value"
         if valid_at > received:
@@ -180,8 +187,9 @@ class LiveBasisState:
                 return "out_of_order"
             if valid_at == previous.valid_timestamp_ms:
                 return "duplicate" if price == previous.price else "conflict"
+        # Keep the time of an unavailable reference so a late price cannot revive it.
         self._references[key] = _ReferenceState(price, valid_at, received)
-        return "accepted"
+        return "unavailable" if price is None else "accepted"
 
     def report_quality(self) -> None:
         """Emit non-overlapping SDK callback counts without retaining raw events."""
@@ -223,7 +231,7 @@ class LiveBasisState:
             self._last_sample[key] = sampled_at
             book = self._books.get(key)
             reference = self._references.get(key)
-            if book is None or reference is None:
+            if book is None or reference is None or reference.price is None:
                 continue
 
             try:
