@@ -6,6 +6,8 @@ rather than reimplement generic infrastructure.
 | Capability | Upstream | Policy |
 |---|---|---|
 | Binance Spot REST / WebSocket | `binance-sdk-spot` | Direct use |
+| Candlestick, volume and replay charts | [TradingView Lightweight Charts™ 5.4.0](docs/research/021-tradingview.md) | Unmodified standalone bundle with attribution. Binance supplies OHLCV. Backtrader supplies simulated fills and equity. |
+| Local chart delivery | [aiohttp.web](https://docs.aiohttp.org/en/stable/web.html) | Optional loopback UI and server-sent events. No hosted data or third-party chart feed. |
 | bStocks reference price / exchangeInfo | Binance official Spot API/SDK | Direct use |
 | US-equity trading calendar | `exchange_calendars` / XNYS | Direct use |
 | Columnar analytics | Polars | Direct use |

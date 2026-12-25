@@ -19,9 +19,15 @@ bstocks-audit-quote-keys = "bstocks_alpha.quote_audit:main"
 bstocks-register-data = "bstocks_alpha.data_plane:main"
 quantos-data = "quantos.data.cli:main"
 quantos-backtest = "quantos.backtest.cli:main"
+quantos-chart = "quantos.chart.server:main"
 
 [project.optional-dependencies]
 backtest = ["backtrader==1.9.78.123"]
+chart = [
+  "aiohttp>=3.12,<4",
+  "backtrader==1.9.78.123",
+  "binance-sdk-spot>=14,<16",
+]
 engine = [
   "nautilus_trader>=1,<2",
 ]
@@ -46,6 +52,7 @@ research = [
   "skfolio>=1,<2",
 ]
 dev = [
+  "aiohttp>=3.12,<4",
   "hatchling>=1.27",
   "backtrader==1.9.78.123",
   "pytest>=8",

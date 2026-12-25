@@ -21,6 +21,17 @@ The system is designed to help a person answer:
 QuantOs may rank, compare, warn and explain. **The human remains the final decision-maker.**
 Automatic order submission and autonomous capital allocation are not the product priority.
 
+## 币安实时 K 线与成交量
+
+在 Python 3.12 虚拟环境中从仓库根目录启动本地行情页。
+
+    python -m pip install -e '.[chart]'
+    quantos-chart --symbol BTCUSDT --interval 1m
+
+打开 `http://127.0.0.1:8765/`。TradingView Lightweight Charts™ 展示币安现货 K 线和成交量。点击左上角切换 USDT 交易对，选择 1 分钟到日线的六种周期。点「运行回测」可用 Backtrader 对比双均线与买入持有，查看成交标记、权益曲线和明细。
+
+页面仅订阅公开行情，无需 API 密钥。回测只用已收盘数据，关闭终端前按 Ctrl+C 停止。参阅[行情来源、断线处理和回测复核](docs/research/021-tradingview.md)。
+
 ## Architecture
 
 [系统架构图与模块职责](docs/architecture/system-platform.md)说明两条路径如何共用同一套来源和证据。
