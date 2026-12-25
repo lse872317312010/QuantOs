@@ -96,3 +96,21 @@ def test_invalid_pin_never_falls_back_to_an_unchecked_read(tmp_path, pin):
     with pytest.raises(SourceAvailabilityError, match="invalid Parquet SHA-256"):
         catalog.register_source(source, parquet_path=tmp_path / "quotes.parquet")
     assert not catalog.list_sources()
+
+
+def test_unpinned_hive_dataset_still_reads_partition_keys(tmp_path):
+    instant = datetime(2026, 10, 4, tzinfo=UTC)
+    part = tmp_path / "instrument_id=X" / "quotes.parquet"
+    part.parent.mkdir()
+    with duckdb.connect() as db:
+        db.sql(
+            "SELECT ? AS ts_event, ? AS ts_received", params=[instant, instant],
+        ).write_parquet(str(part))
+    catalog = AnalyticalCatalog(tmp_path / "catalog.duckdb")
+    catalog.register_source(
+        DataSource("s", "test", "quotes", "parquet"), parquet_path=tmp_path / "*" / "*.parquet",
+    )
+    assert catalog.query_as_of(
+        "s", as_of=instant, timestamp_column="ts_event", instrument_column="instrument_id",
+        instrument_id="X", columns=("instrument_id",),
+    ) == [{"instrument_id": "X"}]

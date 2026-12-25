@@ -366,8 +366,13 @@ class AnalyticalCatalog:
             availability = metadata.get("availability_column", "ts_received")
             sequence = metadata.get("sequence_column")
             self._require_identifier(availability)
+            # The digest covers file bytes only. Hive keys in the path can
+            # otherwise override stored values, including the instrument and prices.
+            scan = "read_parquet(?)"
+            if "parquet_sha256" in metadata:
+                scan = "read_parquet(?, hive_partitioning = false)"
             with _parquet_read(source_id, "open"):
-                fields = con.execute("DESCRIBE SELECT * FROM read_parquet(?)", [parquet_path]).fetchall()
+                fields = con.execute(f"DESCRIBE SELECT * FROM {scan}", [parquet_path]).fetchall()
             schema = {row[0]: row[1] for row in fields}
             for clock in (timestamp_column, availability):
                 if schema.get(clock) != "TIMESTAMP WITH TIME ZONE":
@@ -398,7 +403,7 @@ class AnalyticalCatalog:
                 params.append(instrument_id)
             params.append(limit)
             query = f"""
-                SELECT {projection} FROM read_parquet(?)
+                SELECT {projection} FROM {scan}
                 WHERE {" AND ".join(where)}
                 ORDER BY {", ".join(order)} LIMIT ?
             """

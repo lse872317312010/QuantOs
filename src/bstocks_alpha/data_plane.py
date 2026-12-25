@@ -101,7 +101,10 @@ def register_basis_csv(
         book_path = Path(staging) / "book.parquet"
         reference_path = Path(staging) / "reference.parquet"
 
-        columns = con.read_csv(str(source), header=False, all_varchar=True).fetchone() or ()
+        # Directory names like symbol=Y must not add or override fields in the hashed CSV.
+        columns = con.read_csv(
+            str(source), header=False, all_varchar=True, hive_partitioning=False,
+        ).fetchone() or ()
         check_capture_header(columns)
         if "symbol" not in columns:
             raise ValueError("CSV capture requires a symbol column")
@@ -169,7 +172,7 @@ def register_basis_csv(
                             AS reference_receive_age_ms
                     ),
                     row_number() OVER () AS capture_sequence
-                FROM read_csv_auto(?, header = true, types = ?)
+                FROM read_csv_auto(?, header = true, types = ?, hive_partitioning = false)
             ), captures AS (
                 SELECT
                     *,

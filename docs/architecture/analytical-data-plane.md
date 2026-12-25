@@ -190,6 +190,12 @@ Use absolute local paths without DuckDB glob characters (`*`, `?`, `[`) and regu
 A missing file, symbolic link, digest mismatch or detected change makes that source
 unavailable. The other source remains visible and the existing data quality veto applies.
 
+The CSV importer and queries of hash-verified Parquet files disable DuckDB Hive
+partition inference. A directory such as `instrument_id=Y` or `bid=900` must not
+change the instrument or price stored in the file. For earlier imports under
+such directories, re-import the original CSV into a fresh catalog and directory.
+[Regression tests](../../tests/test_bstocks_data_plane.py) cover both paths.
+
 Keep published files immutable. These checks require a trusted catalog and local directory.
 They cannot prove source authenticity or detect every concurrent change, such as swapping
 a path and restoring it between checks. No automatic repair occurs. Sources without the
