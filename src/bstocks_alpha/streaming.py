@@ -9,7 +9,7 @@ import math
 import os
 import time
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Any
@@ -21,7 +21,10 @@ from binance_sdk_spot.spot import (
     Spot,
 )
 
+from quantos.time import DEFAULT_STALE_AFTER_INTERVALS
+
 from .binance_market import public_spot_client
+from .capture_time import PAIRED_EXPECTED_INTERVAL_S
 from .dataset import append_snapshot_csv
 from .scanner import summarize
 from .snapshot import BasisObservation, _observation
@@ -30,6 +33,28 @@ from .universe import BStockInstrument, discover_bstocks, normalize_symbols
 MAX_STREAMS_PER_CONNECTION = 1024
 DEFAULT_SUBSCRIPTION_DELAY_SECONDS = 0.30
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+STALE_AFTER_US = PAIRED_EXPECTED_INTERVAL_S * DEFAULT_STALE_AFTER_INTERVALS * 1_000_000
+
+
+@dataclass(frozen=True, slots=True)
+class StreamReceipt:
+    """Last sample and cumulative session counts for one symbol. Never includes prices."""
+
+    symbol: str
+    observed_at_utc: str | None = None
+    state: str = "NO_SAMPLE"
+    written: bool = False
+    rows_written: int = 0
+    fresh_rows: int = 0
+    book_accepted: int = 0
+    reference_accepted: int = 0
+    book_age_us: int | None = None
+    reference_receive_age_us: int | None = None
+    reference_lag_us: int | None = None
+
+    def emit(self, label: str) -> None:
+        print(label + "=" + json.dumps(asdict(self), separators=(",", ":"), sort_keys=True),
+              flush=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +111,8 @@ class LiveBasisState:
         self._last_sample: dict[str, datetime] = {}
         self._book_counts: Counter[str] = Counter()
         self._reference_counts: Counter[str] = Counter()
+        self._accepted_books: Counter[str] = Counter()
+        self._accepted_references: Counter[str] = Counter()
 
     @staticmethod
     def _now_ms() -> int:
@@ -139,6 +166,7 @@ class LiveBasisState:
             if update_id == previous.update_id:
                 return "duplicate" if (bid, ask) == (previous.bid, previous.ask) else "conflict"
         self._books[key] = _BookState(bid, ask, update_id, received)
+        self._accepted_books[key] += 1
         return "accepted"
 
     def on_reference(
@@ -189,7 +217,42 @@ class LiveBasisState:
                 return "duplicate" if price == previous.price else "conflict"
         # Keep the time of an unavailable reference so a late price cannot revive it.
         self._references[key] = _ReferenceState(price, valid_at, received)
-        return "unavailable" if price is None else "accepted"
+        if price is None:
+            return "unavailable"
+        self._accepted_references[key] += 1
+        return "accepted"
+
+    def receipt(
+        self, previous: StreamReceipt, observed: datetime, *, written: bool,
+    ) -> StreamReceipt:
+        """Summarize the completed append before allowing another SDK callback."""
+        key = previous.symbol
+        book, ref = self._books.get(key), self._references.get(key)
+        us = (observed - EPOCH) // timedelta(microseconds=1)
+        book_age = us - book.received_timestamp_ms * 1000 if book else None
+        ref_age = us - ref.received_timestamp_ms * 1000 if ref else None
+        lag = us - ref.valid_timestamp_ms * 1000 if ref else None
+        if self._last_sample.get(key) != observed:
+            state = "CLOCK_ROLLBACK"
+        elif ref is not None and ref.price is None:
+            state = "REFERENCE_UNAVAILABLE"
+        elif book_age is None:
+            state = "MISSING_BOTH" if ref is None else "MISSING_BOOK"
+        elif lag is None:
+            state = "MISSING_REFERENCE"
+        elif not written:
+            state = "NOT_WRITTEN"
+        else:
+            # Use the two clocks replayed by the catalog, not the local arrival
+            # of a late reference. The sample can have sub-millisecond precision.
+            state = "STALE" if max(book_age, lag) > STALE_AFTER_US else "FRESH"
+        return StreamReceipt(
+            symbol=key, observed_at_utc=observed.astimezone(UTC).isoformat(),
+            state=state, written=written, rows_written=previous.rows_written + written,
+            fresh_rows=previous.fresh_rows + (state == "FRESH"),
+            book_accepted=self._accepted_books[key], reference_accepted=self._accepted_references[key],
+            book_age_us=book_age, reference_receive_age_us=ref_age, reference_lag_us=lag,
+        )
 
     def report_quality(self) -> None:
         """Emit non-overlapping SDK callback counts without retaining raw events."""
@@ -334,8 +397,9 @@ async def collect_stream(
     use_wss_proxy: bool = False,
     sample_seconds: float = 1.0,
     subscription_delay_seconds: float = DEFAULT_SUBSCRIPTION_DELAY_SECONDS,
-) -> None:
-    """Collect synchronized bStocks book/reference snapshots from official Binance streams."""
+    report_receipts: bool = False,
+) -> list[StreamReceipt]:
+    """Collect snapshots and return the last sample of each symbol after clean shutdown."""
     if discovery_timeout_ms is not None and (
         type(discovery_timeout_ms) is not int or discovery_timeout_ms <= 0
     ):
@@ -480,6 +544,7 @@ async def collect_stream(
 
         print(f"subscribed instruments={len(instruments)} streams={len(handles)}", flush=True)
 
+        results = [StreamReceipt(item.symbol) for item in instruments]
         deadline = None if duration_seconds <= 0 else loop.time() + duration_seconds
 
         while True:
@@ -493,13 +558,23 @@ async def collect_stream(
             await asyncio.wait((interrupted,), timeout=timeout)
             check_connection()
             state.report_quality()
-            observations = state.observations(instruments)
-            append_snapshot_csv(observations, csv_path)
+            observed = datetime.now(UTC)
+            observations = state.observations(instruments, observed=observed)
+            if append_snapshot_csv(observations, csv_path) != len(observations):
+                raise OSError("incomplete CSV append")
+            written = {row.symbol for row in observations}
+            results = [
+                state.receipt(item, observed, written=item.symbol in written) for item in results
+            ]
+            if report_receipts:
+                for item in results:
+                    item.emit("ws_receipt")
             summary = summarize(observations)
             print(
                 f"sample={summary.count}/{len(instruments)} "
                 f"mean_basis={summary.mean_basis_bps:.2f}bps "
-                f"max_gross_edge={summary.max_gross_convergence_edge_bps:.2f}bps"
+                f"max_gross_edge={summary.max_gross_convergence_edge_bps:.2f}bps",
+                flush=True,
             )
     finally:
         try:
@@ -508,6 +583,7 @@ async def collect_stream(
             # During SDK replacement, close can arrive in a later collection.
             forwarding_events = False
             state.report_quality()
+    return results
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -516,10 +592,14 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--quote", default="USDT")
     parser.add_argument(
-        "--symbols",
+        "--symbols", action="append",
         help="Optional comma-separated subset, e.g. SPYBUSDT,NVDABUSDT",
     )
     parser.add_argument("--duration-seconds", type=float, default=300.0)
+    parser.add_argument(
+        "--check-receipts", action="store_true",
+        help="Report each symbol per sample and require a fresh written pair at the final sample",
+    )
     parser.add_argument("--use-wss-proxy", action="store_true",
                         help="Pass WSS_PROXY (HTTP(S) origin without credentials) to the SDK")
     parser.add_argument("--discovery-timeout-ms", type=int,
@@ -537,14 +617,16 @@ def _parser() -> argparse.ArgumentParser:
 def main() -> None:
     parser = _parser()
     args = parser.parse_args()
+    if args.symbols and len(args.symbols) > 1:
+        parser.error("pass all requested names in one comma-separated --symbols list")
     symbols = (
-        {item.strip().upper() for item in args.symbols.split(",") if item.strip()}
+        {item.strip().upper() for item in args.symbols[0].split(",") if item.strip()}
         if args.symbols is not None
         else None
     )
     if symbols is not None and not symbols:
         parser.error("--symbols requires at least one symbol")
-    asyncio.run(
+    results = asyncio.run(
         collect_stream(
             csv_path=args.csv,
             quote_asset=args.quote,
@@ -554,8 +636,15 @@ def main() -> None:
             use_wss_proxy=args.use_wss_proxy,
             sample_seconds=args.sample_seconds,
             subscription_delay_seconds=args.subscription_delay_seconds,
+            report_receipts=args.check_receipts,
         )
     )
+    for item in results:
+        item.emit("ws_result")
+    if not results or any(not item.rows_written for item in results):
+        parser.exit(3, "no paired CSV rows for one or more symbols in this session\n")
+    if args.check_receipts and any(item.state != "FRESH" for item in results):
+        parser.exit(4, "last sample lacks a fresh written pair for one or more symbols\n")
 
 
 if __name__ == "__main__":

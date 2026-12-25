@@ -2,6 +2,8 @@
 
 from collections.abc import Iterable
 
+PAIRED_EXPECTED_INTERVAL_S = 1.0
+
 # Match the entire field after trimming ASCII spaces, before casting it to UTC.
 # DuckDB normalizes some impossible offsets and Chrono accepts leap seconds.
 # Both drop sub-microsecond digits. Only zero padding can be discarded safely.

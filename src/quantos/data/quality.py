@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from numbers import Integral
 
-from quantos.time import as_utc
+from quantos.time import DEFAULT_STALE_AFTER_INTERVALS, as_utc
 
 from .models import DataQualityReport, DataQualityState, DataSource, _finite_number
 
@@ -22,7 +22,7 @@ def assess_data_quality(
     last_event_at: datetime | None,
     observed_count: int,
     expected_count: int | None = None,
-    stale_after_intervals: float = 3.0,
+    stale_after_intervals: float = DEFAULT_STALE_AFTER_INTERVALS,
 ) -> DataQualityReport:
     """Assess a source without inventing data when observations are missing."""
     as_of = as_utc(as_of)

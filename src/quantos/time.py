@@ -2,6 +2,8 @@
 
 from datetime import UTC, datetime
 
+DEFAULT_STALE_AFTER_INTERVALS = 3.0
+
 
 def as_utc(value: datetime) -> datetime:
     if not isinstance(value, datetime) or value.utcoffset() is None:

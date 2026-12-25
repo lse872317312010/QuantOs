@@ -111,6 +111,52 @@ as missing fields and could continue pairing the previous price. Preserve those 
 and mark affected windows unverified when the original events are unavailable.
 Run `pytest -q tests/test_stream_reference_gap.py` for the SDK decoder and recovery checks.
 
+## Checking reception
+
+Use a new file for each check. Select all requested symbols in one comma-separated
+`--symbols` argument. Repeating the option is an error.
+
+    bstocks-stream --symbols SPYBUSDT --duration-seconds 180 --sample-seconds 2 \
+      --check-receipts --csv data/check.csv >check.log 2>check.err
+
+The CLI prints a `ws_result=` JSON line per symbol after a normal shutdown. With
+`--check-receipts`, it also prints `ws_receipt=` per symbol at every sample, including
+silent intervals. The result repeats the last sample. It excludes callbacks during
+cleanup and rows from earlier sessions. Check the process status as well as the log.
+
+| CLI exit | Meaning for a completed sampling window |
+| --- | --- |
+| 0 | Each symbol wrote at least one pair. With `--check-receipts`, each also wrote a fresh pair at the final sample. |
+| 3 | One or more symbols wrote no pairs this run. Earlier versions could exit 0. |
+| 4 | Every symbol wrote a pair, but the requested final freshness check failed. |
+
+Startup, transport, write or cleanup failures can terminate collection before any
+result. Treat those runs as incomplete. The Python `collect_stream` API returns
+the final list of receipts on normal completion. Its `report_receipts=True` option
+enables interval output. Python callers evaluate the results themselves.
+
+Read each symbol's `book_accepted` and `reference_accepted` as cumulative counts of
+accepted price updates through `observed_at_utc`. Rejections and null references do
+not increment them. `written` describes the current sample. `rows_written` counts
+successful CSV appends for the symbol in this session, including cached pairs.
+`fresh_rows` counts the fresh subset. One sample may cover many callbacks or none.
+Compare consecutive counts to identify new arrivals. Keep the log with the CSV.
+
+- `FRESH` and `STALE` describe written samples. As in catalog replay, a book age
+  (`book_age_us`) or reference engine lag (`reference_lag_us`) **above** three seconds
+  is stale. `reference_receive_age_us` measures local receipt age separately.
+  The limit is independent of the sampling interval. A recently received reference
+  can already be stale. Missing times are null.
+- `MISSING_BOOK`, `MISSING_REFERENCE`, `MISSING_BOTH` and `REFERENCE_UNAVAILABLE` identify
+  gaps. `CLOCK_ROLLBACK` and `NOT_WRITTEN` flag a skipped sample. `NO_SAMPLE` means
+  that collection ended before any sample attempt.
+
+Binance [bookTicker](https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-streams.md#individual-symbol-book-ticker-streams)
+publishes when a best price or quantity changes. Silence alone cannot distinguish
+an unchanged book from a delivery gap. A fresh final sample cannot prove continuous
+coverage, zero packet loss or a running service after shutdown. See
+`tests/test_stream_receipt_status.py` for split feeds, stale values and I/O failures.
+
 ## Run
 
     bstocks-stream --symbols SPYBUSDT,NVDABUSDT --duration-seconds 600
