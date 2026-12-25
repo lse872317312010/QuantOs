@@ -545,20 +545,37 @@ async def collect_stream(
         print(f"subscribed instruments={len(instruments)} streams={len(handles)}", flush=True)
 
         results = [StreamReceipt(item.symbol) for item in instruments]
-        deadline = None if duration_seconds <= 0 else loop.time() + duration_seconds
+        started = loop.time()
+        deadline = None if duration_seconds <= 0 else started + duration_seconds
+        period = max(sample_seconds, time.get_clock_info("monotonic").resolution)
+        slot = 0
 
         while True:
-            timeout = sample_seconds
-            if deadline is not None:
-                remaining = deadline - loop.time()
-                if remaining <= 0:
+            now = loop.time()
+            if deadline is not None and now >= deadline:
+                break
+            # Keep the original phase across writes. Skip elapsed slots instead of
+            # replaying cached quotes for sampling instants we missed.
+            # Keep a just-completed write on the boundary despite float rounding.
+            earliest = math.nextafter(now, -math.inf)
+            slot = max(slot + 1, math.ceil((earliest - started) / period))
+            due = started + slot * period
+            # A decimal period can land one float below the end (e.g. 3 * 0.7).
+            if deadline is not None and due >= math.nextafter(deadline, -math.inf):
+                due = deadline
+            while True:
+                # Keep the interruption pending across timeouts, including early timer wakes.
+                await asyncio.wait((interrupted,), timeout=max(0.0, due - now))
+                check_connection()
+                now = loop.time()
+                if now >= due:
                     break
-                timeout = min(timeout, remaining)
-            # asyncio.wait leaves the same interruption signal pending after a timeout.
-            await asyncio.wait((interrupted,), timeout=timeout)
-            check_connection()
             state.report_quality()
             observed = datetime.now(UTC)
+            # A late wake can land exactly on a later slot. This observation
+            # already covers it, even if writing takes no measurable time.
+            sampled = math.nextafter(loop.time(), math.inf)
+            slot = max(slot, math.floor((sampled - started) / period))
             observations = state.observations(instruments, observed=observed)
             if append_snapshot_csv(observations, csv_path) != len(observations):
                 raise OSError("incomplete CSV append")

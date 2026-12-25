@@ -190,8 +190,16 @@ Default output:
     data/stream_basis.csv
 
 A duration <= 0 keeps sampling until the process stops or the SDK signals close or reconnect.
-For a positive duration the final sampling wait is capped at the remaining time. A short
-window may end with a partial interval. File writes and SDK cleanup can take additional time.
+The sample clock starts after subscription confirmation. The collector schedules each
+interval from that monotonic start time so writing the previous row does not add a delay
+to every subsequent interval. Intervals below the clock resolution use that resolution.
+Each row records its actual UTC observation time, even when a timer fires late.
+
+If the collector is still busy when a sampling time passes, it skips that time. It never
+backfills missed samples. A positive duration caps the last wait at the remaining time,
+so the window can end with a partial interval. File writes and SDK cleanup can take
+additional time. Callback counts and row counts can differ even with both feeds active.
+Earlier versions waited a full interval after every write. Preserve those original times.
 
 ## Next step
 

@@ -1,5 +1,6 @@
 """A confirmed subscription and a nonempty CSV do not establish fresh reception."""
 
+import asyncio
 import csv
 import json
 import sys
@@ -226,3 +227,73 @@ def test_repeated_symbols_option_cannot_silently_drop_an_instrument(monkeypatch,
         streaming.main()
     assert exc.value.code == 2
     assert "--symbols" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("duration,period,cost,wake_offsets,expected", [
+    (300, 1, 0.004, [], list(range(1, 301))),
+    (3.25, 1, 0.125, [], [1, 2, 3, 3.25]),
+    (6, 1, 1.25, [], [1, 3, 5]),  # Overruns skip slots, with no burst of invented samples.
+    (5, 1, 0, [1.25], [2.25, 3, 4, 5]),  # Record the actual late wake.
+    (5.25, 1, 0, [2], [3, 4, 5, 5.25]),  # Wake on a later slot, consume it just once.
+    (5.25, 1, 2, [], [1, 3, 5]),  # A write finishing on a later slot can sample it.
+    (3, 1, 0, [-0.01], [1, 2, 3]),  # An early timer must wait out the remainder.
+    (0.3, 0.1, 0, [], [0.1, 0.2, 0.3]),
+    (0.35, 0.1, 0.2, [], [0.1, 0.3]),  # Finishing at 0.1 + 0.2 still hits slot 3.
+    (2.1, 0.7, 0, [], [0.7, 1.4, 2.1]),
+    (0.125, 1, 0, [], [0.125]),
+])
+def test_sampler_uses_elapsed_time_and_never_backdates_quotes(
+    tmp_path, monkeypatch, duration, period, cost, wake_offsets, expected,
+):
+    """Simulate timer jitter and disk latency while writing the actual two-symbol CSV."""
+    streams = _install(monkeypatch, "both")
+    offsets = iter(wake_offsets)
+    elapsed = 0.0
+    waits = 0
+
+    class Timer:
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+
+        def get_running_loop(self):
+            return SimpleNamespace(
+                time=lambda: elapsed, create_future=asyncio.get_running_loop().create_future,
+            )
+
+        async def wait(self, pending, **options):
+            nonlocal elapsed, waits
+            if "timeout" not in options:  # Normal subscription startup.
+                return await asyncio.wait(pending, **options)
+            waits += 1
+            assert waits <= len(expected) + 2
+            elapsed += options["timeout"] + next(offsets, 0)
+            return set(), set(pending)
+
+    append = streaming.append_snapshot_csv
+
+    def slow_write(rows, path):
+        nonlocal elapsed
+        count = append(rows, path)
+        elapsed += cost
+        return count
+
+    clock = SimpleNamespace(now=lambda _: streaming.EPOCH + timedelta(seconds=elapsed))
+    monkeypatch.setattr(streaming, "asyncio", Timer())
+    monkeypatch.setattr(streaming, "datetime", clock)
+    monkeypatch.setattr(streaming.time, "time_ns", lambda: int(elapsed * 1e9))
+    monkeypatch.setattr(streaming, "append_snapshot_csv", slow_write)
+    target = tmp_path / "paced.csv"
+    reports = asyncio.run(streaming.collect_stream(
+        csv_path=str(target), duration_seconds=duration, sample_seconds=period,
+    ))
+    with target.open(newline="") as f:
+        rows = list(csv.DictReader(f))
+    for item in reports:
+        matching = [row for row in rows if row["symbol"] == item.symbol]
+        assert [row["observed_at_utc"] for row in matching] == [
+            (streaming.EPOCH + timedelta(seconds=t)).isoformat() for t in expected
+        ]
+        assert [int(row["book_age_ms"]) for row in matching] == [round(t * 1000) for t in expected]
+        assert item.rows_written == len(expected)
+        assert item.book_accepted == item.reference_accepted == 1
+    streams.close_connection.assert_awaited_once_with(close_session=True)
