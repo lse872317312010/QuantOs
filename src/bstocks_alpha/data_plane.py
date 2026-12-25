@@ -12,7 +12,7 @@ import duckdb
 
 from quantos.data import AnalyticalCatalog, DataSource, Instrument, SnapshotSourceQuery
 
-from .capture_time import ISO_CAPTURE_PATTERN, check_capture_header
+from .capture_time import ISO_CAPTURE_PATTERN, PAIRED_EXPECTED_INTERVAL_S, check_capture_header
 
 BOOK_SOURCE_ID = "binance.bstocks.book"
 REFERENCE_SOURCE_ID = "binance.bstocks.reference"
@@ -280,7 +280,7 @@ def register_basis_csv(
                 provider="binance",
                 dataset="bstocks_book",
                 source_type="parquet",
-                expected_interval_s=1.0,
+                expected_interval_s=PAIRED_EXPECTED_INTERVAL_S,
                 description="Best bid/ask observations extracted from paired bStocks collection.",
                 metadata={
                     "availability_column": "ts_available",
@@ -298,7 +298,7 @@ def register_basis_csv(
                 provider="binance",
                 dataset="bstocks_reference_price",
                 source_type="parquet",
-                expected_interval_s=1.0,
+                expected_interval_s=PAIRED_EXPECTED_INTERVAL_S,
                 description="Reference-price observations extracted from paired bStocks collection.",
                 metadata={
                     "availability_column": "ts_available",

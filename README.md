@@ -129,6 +129,11 @@ validated investment performance. See the acceptance gates in `ROADMAP.md`.
     bstocks-stream --symbols SPYBUSDT,NVDABUSDT --duration-seconds 60
     bstocks-analyze --input data/stream_basis.csv
 
+For a bounded check of automatic reception, choose a new CSV path and run
+`bstocks-stream --symbols SPYBUSDT --duration-seconds 180 --check-receipts --csv data/check.csv`.
+Read the [per-symbol receipt report](docs/research/002-websocket-collection.md#checking-reception)
+to distinguish accepted updates, written pairs and the freshness of the final sample.
+
 Important outputs include:
 
     data/research/forward_outcomes.parquet
