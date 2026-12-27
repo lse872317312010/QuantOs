@@ -2,13 +2,11 @@
 
 import argparse
 import json
-import os
 import sys
 from datetime import UTC, datetime
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
-from stat import S_ISREG
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
@@ -18,6 +16,7 @@ import verify_p1_fomc as statement
 import verify_p2_fomc as single
 from p2_failure_cases import failure_cases
 from p2_policy import policy_positions
+from review_inputs import read_regular
 
 from quantos.data import AnalyticalCatalog
 from quantos.data.catalog import SourceAvailabilityError
@@ -264,22 +263,10 @@ def _check(path: Path | None, size: int, digest: str, check) -> dict:
         return {"status": "not_provided"}
     try:
         try:
-            info = path.lstat()
+            data = read_regular(path, size, exact=True)
         except FileNotFoundError:
             return {"status": "missing"}
-        if not S_ISREG(info.st_mode) or info.st_size != size:
-            raise ValueError("expected a regular file of the approved length")
-        flags = (
-            os.O_RDONLY
-            | getattr(os, "O_NONBLOCK", 0)
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_BINARY", 0)
-        )
-        with os.fdopen(os.open(path, flags), "rb") as source:
-            if not os.path.samestat(info, os.fstat(source.fileno())):
-                raise ValueError("file replaced")
-            data = source.read(size + 1)
-        if len(data) != size or sha256(data).hexdigest() != digest:
+        if sha256(data).hexdigest() != digest:
             raise ValueError("unexpected input")
         with TemporaryDirectory() as root:
             return {

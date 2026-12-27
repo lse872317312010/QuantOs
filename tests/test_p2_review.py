@@ -342,3 +342,19 @@ def test_policy_requires_exact_fields_and_references_even_if_counts_match(app, b
         altered["positions"][which].update(change)
         with pytest.raises(ValueError):
             verify(altered)
+
+
+def test_missing_at_first_check_differs_from_disappearance(app, monkeypatch, tmp_path):
+    path = tmp_path / "private"
+    digest = sha256(b"test").hexdigest()
+    assert app._check(path, 4, digest, None) == {"status": "missing"}
+    path.write_bytes(b"test")
+    original = os.open
+
+    def after_lstat(file, *args, **kwargs):
+        if file == path:
+            raise FileNotFoundError("private")
+        return original(file, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", after_lstat)
+    assert app._check(path, 4, digest, None) == {"status": "failed", "error": "read_or_storage"}
