@@ -12,7 +12,7 @@ quantos-backtest --input examples/backtrader_demo.csv --output costs.json --comp
 quantos-verify-replay --input examples/backtrader_demo.csv --report costs.json
 ```
 
-普通回测也用第三条命令，换成相应 CSV 和 JSON 即可。保留原始文件，避免用表格软件另存 CSV。输入上限为 4 MiB、20,000 根，报告上限为 32 MiB。命令只读取本地文件并打印核对结果，无需启动行情页或连接币安。
+普通回测也用第三条命令，换成相应 CSV 和 JSON 即可。保留原始文件，避免用表格软件另存 CSV。每项参数只写一次，使用完整名称。输入上限为 4 MiB、20,000 根，报告上限为 32 MiB。命令只读取本地文件并打印核对结果，无需启动行情页或连接币安。
 
 ## 怎样读结果
 

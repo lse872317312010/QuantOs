@@ -131,19 +131,32 @@ def _verify(args) -> dict:
     }
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # An argparse diagnostic may include an unrecognised path or digest.
+        self.exit(2, "请检查参数及重复选项，使用 --help 查看用法\n")
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="离线重算历史回测，无法独立核实行情来源")
-    parser.add_argument("--input", required=True, type=Path, help="原始 CSV")
-    parser.add_argument("--report", required=True, type=Path, help="回测报告 JSON")
-    parser.add_argument("--report-sha256", help="独立保存的报告 SHA-256")
-    parser.add_argument("--require-chart", action="store_true", help="强制检查图表及成交量")
+    parser = _Parser(description="离线重算历史回测，无法独立核实行情来源", allow_abbrev=False)
+    parser.add_argument("--input", required=True, type=Path, action="append", help="原始 CSV")
+    parser.add_argument("--report", required=True, type=Path, action="append", help="回测报告 JSON")
+    parser.add_argument("--report-sha256", action="append", help="独立保存的报告 SHA-256")
+    parser.add_argument("--require-chart", action="count", help="强制检查图表及成交量")
     args = parser.parse_args(argv)
+    for key, values in vars(args).items():
+        if isinstance(values, list):
+            if len(values) != 1:
+                parser.error("duplicate option")
+            setattr(args, key, values[0])
+    if args.require_chart not in (None, 1):
+        parser.error("duplicate option")
     try:
         summary = _verify(args)
     except _Mismatch as exc:
-        parser.error(str(exc))
+        parser.exit(2, f"{exc}\n")
     except (OSError, ValueError, TypeError, ArithmeticError, LookupError, RuntimeError, csv.Error):
-        parser.error("无法核对，请检查输入、报告、时钟及 Backtrader 安装")
+        parser.exit(2, "无法核对，请检查输入、报告、时钟及 Backtrader 安装\n")
     print(json.dumps(summary, allow_nan=False))
     if summary["run_status"] != "complete":
         parser.exit(1)

@@ -161,3 +161,15 @@ def test_bounded_strict_input_without_echoing_file_contents(check, monkeypatch):
         check(RAW, bad, code=2)
     monkeypatch.setattr("quantos.backtest.verify.MAX_REPORT_BYTES", len(doc) - 1)
     check(RAW, doc, code=2)
+
+def test_duplicate_flags_abbreviations_and_path_leaks_are_refused(check, download, tmp_path):
+    raw, saved = download
+    digest = sha256(json.dumps(saved).encode()).hexdigest()
+    for invalid in (
+        ["--input", str(tmp_path / "private.csv")],
+        ["--report", str(tmp_path / "private.json")],
+        ["--report-sha256", "0" * 64, "--report-sha256", digest],
+        ["--report-sha", digest], ["--require-chart", "--require-chart"],
+        ["/private/name"],
+    ):
+        check(raw, saved, *invalid, code=2)
