@@ -142,3 +142,30 @@ def test_no_reviewable_pairs_yields_no_timing_estimate(cli, tmp_path):
         "count": 0, "min_us": None, "median_us": None,
         "max_us": None, "lt_1s": 0, "lt_2s": 0,
     }
+
+def test_exact_decimal_midpoint_is_zero(cli, tmp_path):
+    report = cli.measure(write(
+        tmp_path, pair("2021-01-01T00:00:00Z", bid="720.06", ask="720.08", reference_price="720.07"),
+        pair("2021-01-01T00:00:01Z", bid="720.06", ask="720.08", reference_price="720.071"),
+    ))
+    zero, nonzero = report["samples"]
+    assert zero["status"] == "ZERO_BASIS" and zero["review_upper_bound_us"] is None
+    assert nonzero["review_upper_bound_us"] == 2_800_000
+    assert report["healthy_pairs"]["count"] == 2
+    assert report["healthy_nonzero_pairs"]["count"] == 1
+
+
+def test_missing_or_lossy_prices_in_hidden_rows_block_entire_batch(cli, tmp_path, capsys):
+    valid = pair("2021-04-20T00:00:00Z")
+    for bad in [
+        pair("2021-04-20T00:00:01Z", bid="", reference_receive_age_ms=101),
+        pair("2021-04-20T00:00:00Z", ask=""),
+        pair("2021-04-20T00:00:01Z", lag=2000, reference_price=""),
+        pair("2021-04-20T00:00:01Z", reference_price="100.00000000000000000001"),
+    ]:
+        assert cli.main([str(write(tmp_path, bad, valid))]) == 1
+        assert json.loads(capsys.readouterr().out).keys() == {"error"}
+    with pytest.raises(SystemExit) as caught:
+        cli.main(["input", "/private/synthetic"])
+    assert caught.value.code == 2
+    assert "private" not in capsys.readouterr().err
