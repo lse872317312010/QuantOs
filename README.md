@@ -127,8 +127,9 @@ validated investment performance. See the acceptance gates in `ROADMAP.md`.
 
     python -m pip install -e '.[backtest]'
     quantos-backtest --input examples/backtrader_demo.csv --output sma.json
+    quantos-verify-replay --input examples/backtrader_demo.csv --report sma.json
 
-参阅[样例、时间格式与验证边界](docs/research/013-backtrader.md)。双均线可调整短期、长期窗口。自定义信号用 `--strategy target`。添加 `--compare-costs` 可对比零成本、当前和双倍成本，保留每档成交和失败原因。
+参阅[样例、时间格式与验证边界](docs/research/013-backtrader.md)。双均线可调整短期、长期窗口。自定义信号用 `--strategy target`。添加 `--compare-costs` 可对比零成本、当前和双倍成本，保留每档成交和失败原因。用[离线复算工具](docs/research/replay-verification.md)核对原始 CSV 与完整报告。若核对图表下载，请加 `--require-chart`。
 
 ### Quick research run
 
