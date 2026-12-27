@@ -26,11 +26,13 @@ const pct = n => (n > 0 ? "+" : "") + n.toFixed(3) + "%";
 let {symbol, initial: interval} = document.documentElement.dataset;
 let rows = [], precision = 2, inspected = null;
 let source, revision, retryTimer, deadline, lastArrival, snapshotAt, attempts = 0;
+let pushes = 0, finals = 0;
 let requiresRefresh = false;
 let replayJob, report, equity;
 const base = () => symbol.slice(0, -4);
 const price = value => fmt(value, precision);
 const selected = () => document.querySelector("#periods [aria-pressed=true]").textContent;
+const closedCount = () => rows.length - (rows.at(-1)?.closed === false ? 1 : 0);
 
 function makeChart(element) {
   return tv.createChart(element, {
@@ -93,7 +95,7 @@ function quote() {
   }
   for (const key of ["open", "high", "low"]) set(key, price(bar[key]));
   set("volume", vol(bar.volume));
-  const n = rows.length - (bar.closed ? 0 : 1);
+  const n = closedCount();
   set("scope", `${symbol} · ${selected()} · ${n} 根已收盘`);
   $("run").disabled = !revision || !n || !!replayJob;
   readBar();
@@ -116,9 +118,47 @@ function drawSnapshot(reset) {
   if (reset) chart.timeScale().scrollToRealTime();
 }
 
+function canSaveSnapshot() {
+  return !!revision && source?.readyState === EventSource.OPEN && !document.hidden && closedCount() > 0;
+}
+
+function showReceipts(bar) {
+  if (bar) {
+    pushes++;
+    if (bar.closed) finals++;
+  } else {
+    pushes = finals = 0;
+  }
+  set("pushCount", pushes);
+  set("closeCount", finals);
+  set("latency", bar ? `${bar.received_ms - bar.as_of_ms} ms` : "—");
+  $("snapshot").disabled = !canSaveSnapshot();
+}
+
+function saveFile(name, file, type) {
+  const link = document.createElement("a");
+  link.download = name;
+  link.href = URL.createObjectURL(new Blob([file], {type}));
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+$("snapshot").onclick = () => {
+  if (!canSaveSnapshot()) return;
+  // Use the received values, never the chart's rounded labels or a replay result.
+  const bars = rows.slice(0, closedCount()).map(
+    ({time, open, high, low, close, volume, closed, as_of_ms, received_ms}) =>
+      ({time, open, high, low, close, volume, closed, as_of_ms, received_ms})
+  );
+  const data = {schema: "quantos.chart-snapshot.v1", source: "binance.spot.klines", symbol, interval, bars};
+  saveFile(`${symbol}-${interval}-${bars.at(-1).time}.snapshot.json`,
+    JSON.stringify(data, null, 2), "application/json");
+};
+
 function accept(msg) {
   if (msg.symbol !== symbol || msg.interval !== interval || !msg.id) throw new Error();
   const snapshot = msg.kind === "snapshot";
+  if (!snapshot && !revision) throw new Error();
   if (revision && revision !== msg.id) clearReplay("已收盘数据已更新，可重新回测");
   revision = msg.id;
   if (snapshot) {
@@ -144,7 +184,8 @@ function accept(msg) {
   const last = rows.at(-1);
   const time = clock(last.received_ms);
   lastArrival = performance.now();
-  set("sync", snapshot ? `历史行情 · ${time} 载入` : `交易所 ${clock(last.as_of_ms)} · 本地接收 ${time}`);
+  showReceipts(snapshot ? null : last);
+  set("sync", snapshot ? `历史行情 · ${time} 载入，不计推送` : `交易所 ${clock(last.as_of_ms)} · 本地接收 ${time}`);
   if (snapshot) {
     snapshotAt = lastArrival;
     showStatus("等待推送", "idle");
@@ -168,6 +209,7 @@ function stop() {
   clearTimeout(deadline);
   source?.close();
   source = revision = lastArrival = null;
+  showReceipts(null);
   $("run").disabled = true;
   clearReplay();
 }

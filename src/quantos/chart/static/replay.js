@@ -106,11 +106,7 @@ function download(ext) {
   const csv = ext === "csv";
   const file = csv ? report.chart.ohlc_csv : JSON.stringify(report, null, 2);
   const type = csv ? "text/csv" : "application/json";
-  const link = document.createElement("a");
-  link.download = `${symbol}-${interval}-${report.chart.last_close_ms}.${ext}`;
-  link.href = URL.createObjectURL(new Blob([file], {type}));
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  saveFile(`${symbol}-${interval}-${report.chart.last_close_ms}.${ext}`, file, type);
 }
 $("json").onclick = () => download("json");
 $("csv").onclick = () => download("csv");

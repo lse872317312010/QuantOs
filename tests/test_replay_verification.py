@@ -10,6 +10,7 @@ from quantos.backtest import Settings, compare_costs, replay
 from quantos.backtest.verify import main
 from quantos.chart.candles import Candle
 from quantos.chart.replay import chart_replay, closed_csv
+from quantos.chart.window import Window
 
 RAW = b"""timestamp,open,high,low,close,target,available_at
 2025-11-02T01:00:00-04:00,100,100,100,100,1,2025-11-02T05:59Z
@@ -84,7 +85,7 @@ def test_reproducing_a_failed_scenario_keeps_it_failed(check, cash, status, fail
 
 
 @pytest.fixture
-def download():
+def chart_bars():
     candles = []
     for i, close in enumerate([99.0, 105.0, 95.0]):
         start = 1_735_689_600_000 + i * 60_000
@@ -93,6 +94,12 @@ def download():
             open=100, high=110.0, low=90.0, close=close, closed=True,
             as_of_ms=start + 60_000, received_ms=start + 60_015, volume=i * 10.0,
         ))
+    return candles
+
+
+@pytest.fixture
+def download(chart_bars):
+    candles = chart_bars
     raw = closed_csv(candles)
     saved = chart_replay(candles, Settings(fast=1, slow=2, units=1))
     saved["chart"]["ohlc_csv"] = raw.decode()
@@ -173,3 +180,66 @@ def test_duplicate_flags_abbreviations_and_path_leaks_are_refused(check, downloa
         ["/private/name"],
     ):
         check(raw, saved, *invalid, code=2)
+
+@pytest.fixture
+def snapshot(chart_bars):
+    bars = Window("BTCUSDT", "1m", chart_bars).snapshot()["bars"]
+    # Browser JSON.stringify uses an integer spelling when possible.
+    bars[1].update(volume=10, high=110)
+    return {
+        "schema": "quantos.chart-snapshot.v1", "symbol": "BTCUSDT",
+        "source": "binance.spot.klines", "interval": "1m", "bars": bars,
+    }
+
+
+def test_separate_snapshot_binds_positive_volumes_and_clocks(check, download, snapshot, tmp_path):
+    raw, saved = download
+    path = tmp_path / "private.snapshot.json"
+    path.write_bytes(json.dumps(snapshot).encode())
+    digest = sha256(path.read_bytes()).hexdigest()
+    args = ["--snapshot", str(path)]
+    pin = ["--snapshot-sha256", digest]
+    result = check(raw, saved, *args, *pin)
+    assert result["volume_check"] == "matches_saved_snapshot"
+    assert result["snapshot_sha256"] == digest and result["snapshot_digest_checked"]
+    assert not result["source_verified"] and result["availability"] == "assumed_before_next_open"
+    check(raw, saved, *pin, code=2)
+    check(raw, saved, *args, *args, code=2)
+    check(raw, saved, *args, *pin, *pin, code=2)
+    check(RAW, replay(RAW, OPTIONS), *args, code=2)
+    check(RAW, compare_costs(RAW, OPTIONS), *args, code=2)
+    # A non-maximum clock isn't present in the report. A separately retained
+    # snapshot digest detects edits even when the new clock is still coherent.
+    snapshot["bars"][0]["received_ms"] += 1
+    path.write_bytes(json.dumps(snapshot).encode())
+    assert not check(raw, saved, *args)["snapshot_digest_checked"]
+    check(raw, saved, *args, *pin, code=2)
+    saved["chart"]["base_volumes"][1] = 11
+    assert check(raw, saved)["volume_check"] == "report_only"
+    check(raw, saved, *args, code=2)
+
+
+def test_malformed_snapshot_never_falls_back_to_report(check, download, snapshot, tmp_path):
+    raw, saved = download
+    path = tmp_path / "private.snapshot.json"
+    args = ["--snapshot", str(path)]
+    bars = snapshot["bars"]
+    for invalid in (
+        None, [], {}, dict(snapshot, bars=[]), dict(snapshot, bars=bars[:-1]),
+        dict(snapshot, bars=bars[::-1]), dict(snapshot, source="private"),
+        dict(snapshot, symbol="ETHUSDT"), dict(snapshot, interval="5m"),
+        dict(snapshot, schema="unknown"), dict(snapshot, revision="secret"),
+    ):
+        path.write_bytes(json.dumps(invalid).encode())
+        check(raw, saved, *args, code=2)
+    for change in (
+        {"closed": False}, {"closed": 1}, {"time": bars[0]["time"] + 1},
+        {"open": 101}, {"volume": True}, {"volume": 5}, {"unexpected": 0},
+        {"as_of_ms": bars[0]["as_of_ms"] - 2}, {"received_ms": bars[0]["as_of_ms"] - 1},
+        {"received_ms": saved["chart"]["received_ms"] + 1},
+    ):
+        changed = dict(snapshot, bars=[dict(bars[0], **change), *bars[1:]])
+        path.write_bytes(json.dumps(changed).encode())
+        check(raw, saved, *args, code=2)
+    path.write_bytes(b'{"source":"private",' + json.dumps(snapshot).encode()[1:])
+    check(raw, saved, *args, code=2)
