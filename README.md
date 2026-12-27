@@ -265,6 +265,8 @@ PYTHONPATH=src python tools/review_p3.py --body /path/to/p1-fomc-body.txt --stre
 
 第二条命令应得到 `INVESTIGATE`。声明在本次临时库可见时，盘口和参考价都已过期。工具不产生预测、审批凭证或评分。
 
+已保留首版 JSON 和 Markdown 的审核者，可[生成本地审阅页并核对独立意见](docs/architecture/p3-review.md#给首版留下独立意见)。页面无默认选择，意见不进入预测登记库。
+
 Architecture decisions:
 
 - `docs/decisions/0001-upstream-first.md`
