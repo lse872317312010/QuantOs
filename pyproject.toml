@@ -19,6 +19,7 @@ bstocks-audit-quote-keys = "bstocks_alpha.quote_audit:main"
 bstocks-register-data = "bstocks_alpha.data_plane:main"
 quantos-data = "quantos.data.cli:main"
 quantos-backtest = "quantos.backtest.cli:main"
+quantos-verify-replay = "quantos.backtest.verify:main"
 quantos-chart = "quantos.chart.server:main"
 
 [project.optional-dependencies]

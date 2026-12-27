@@ -40,7 +40,7 @@ quantos-backtest --input chart.csv --output checked.json \
   --fast 5 --slow 15 --cash 1000000 --units 1 --fee-bps 5 --slip-bps 2
 ```
 
-复核两个报告的输入摘要、`strategy`、`benchmark` 与 `timestamps`。CLI 只看传入的 OHLC，图表额外执行的零成交量检查须结合 JSON 中的 `chart.base_volumes` 核对。本页限单标的、单币种的历史探索，不写正式预测、风险状态或交易账户，不构成样本外证明或路线图阶段验收。
+将同次下载的 JSON 命名为 `report.json`，运行 `quantos-verify-replay --input chart.csv --report report.json --require-chart` 可按原参数[复算图表及完整模拟账目](replay-verification.md)。只有 OHLC 的 CSV 无法独立证实报告中的成交量。本页限单标的、单币种的历史探索，不写正式预测、风险状态或交易账户，不构成样本外证明或路线图阶段验收。
 
 ## 依赖与维护
 
