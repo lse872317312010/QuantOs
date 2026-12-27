@@ -65,7 +65,18 @@
         <div id="chart"></div>
         <div id="message" role="status">正在加载币安现货 K 线…</div>
       </div>
-      <div id="feedDetail"><span id="sync">正在读取历史行情</span><span>北京时间 UTC+8</span></div>
+      <div id="feedDetail">
+        <span id="sync">正在读取历史行情</span><span id="zone">北京时间 UTC+8</span>
+        <div id="receipts" title="只统计本次连接收到的有效实时推送，不含历史加载。计数无法证明没有遗漏。">
+          <span>本次推送 <b id="pushCount">0</b> 次</span>
+          <span>其中收盘 <b id="closeCount">0</b> 次</span>
+          <span title="最近一次推送从交易所事件到本地服务接收的时间差">最近延迟 <b id="latency">—</b></span>
+        </div>
+        <button id="snapshot" type="button" disabled title="下载已收盘 K 线的量价和时间（JSON）">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v11m-4-4 4 4 4-4M3 13v4h14v-4"/></svg>
+          保存行情快照 <span>仅已收盘</span>
+        </button>
+      </div>
     </section>
     <aside class="panel" id="simulation" aria-label="模拟回测">
       <div class="subhead"><h2>历史回测</h2><span class="engine">Backtrader</span></div>

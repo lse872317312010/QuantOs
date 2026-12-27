@@ -30,6 +30,8 @@ Automatic order submission and autonomous capital allocation are not the product
 
 打开 `http://127.0.0.1:8765/`。TradingView Lightweight Charts™ 展示币安现货 K 线和成交量。点击左上角切换 USDT 交易对，选择 1 分钟到日线的六种周期。点「运行回测」可用 Backtrader 对比双均线与买入持有，查看成交标记、权益曲线和明细。
 
+图下方显示本次连接的推送次数、收盘次数和最近延迟。可在回测前点「保存行情快照」，用同一窗口的[已收盘量价与报告逐根核对](docs/research/replay-verification.md#另存行情快照)。
+
 页面仅订阅公开行情，无需 API 密钥。回测只用已收盘数据，关闭终端前按 Ctrl+C 停止。参阅[行情来源、断线处理和回测复核](docs/research/021-tradingview.md)。
 
 ## Architecture
