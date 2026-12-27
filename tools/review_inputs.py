@@ -16,10 +16,14 @@ def read_regular(path: Path, limit: int, *, exact: bool = False) -> bytes:
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_BINARY", 0)
     )
-    with os.fdopen(os.open(path, flags), "rb") as source:
-        if not os.path.samestat(info, os.fstat(source.fileno())):
-            raise ValueError("file replaced")
-        data = source.read(limit + 1)
+    try:
+        with os.fdopen(os.open(path, flags), "rb") as source:
+            if not os.path.samestat(info, os.fstat(source.fileno())):
+                raise ValueError("file replaced")
+            data = source.read(limit + 1)
+    except FileNotFoundError as exc:
+        # A disappearance after lstat is a read failure, not an absent archive.
+        raise OSError("file disappeared during read") from exc
     if len(data) != info.st_size:
         raise ValueError("file resized")
     return data

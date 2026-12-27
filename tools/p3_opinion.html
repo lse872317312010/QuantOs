@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" translate="no">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
@@ -72,7 +72,7 @@ output{display:block;font-size:14px;overflow-wrap:anywhere;color:#095d55;margin-
 <pre>$brief</pre>
 </details>
 </div>
-<form id="opinion" data-material="$binding" autocomplete="off">
+<form id="opinion" data-material="$binding" autocomplete="off" spellcheck="false">
 <h2>你的研究意见</h2>
 <p class="help">本次仅审阅这张假设卡。不会登记预测、验收阶段或触发交易。</p>
 <fieldset>
@@ -86,7 +86,7 @@ output{display:block;font-size:14px;overflow-wrap:anywhere;color:#095d55;margin-
 <label for="comment">理由或下一步建议</label>
 <textarea id="comment" required maxlength="1000" placeholder="请写下你对证据、反例或审核时间的看法。"></textarea>
 <button type="submit">下载独立意见 JSON</button>
-<small>使用设备的 UTC 时间。意见只保存在下载文件中，请自行保管。文件没有电子签名，页面不上传内容。</small>
+<small>署名和理由分别须含汉字、字母或数字。使用设备的 UTC 时间。意见只保存在下载文件中，请自行保管。文件没有电子签名，页面不上传内容。</small>
 <output id="status" aria-live="polite"></output>
 <noscript>请允许在此本地文件中运行 JavaScript 后再导出。</noscript>
 </form>
@@ -106,8 +106,9 @@ form.addEventListener("submit", async event => {
   event.preventDefault();
   for (const field of [reviewer, comment]) {
     const value = field.value.trim();
-    if (!value || /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(value.replaceAll("\n", ""))) {
-      field.setCustomValidity("请填写可见文字，勿使用控制字符。");
+    const hasText = /[\p{L}\p{N}]/u.test(value.replace(/[\u115f\u1160\u3164\uffa0]/gu, ""));
+    if (!hasText || /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(value.replaceAll("\n", ""))) {
+      field.setCustomValidity("请至少输入一个汉字、字母或数字，勿使用控制字符。");
       field.reportValidity();
       return;
     }

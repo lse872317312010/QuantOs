@@ -75,6 +75,9 @@ def _text(value, limit, *, multiline=False):
         raise ValueError
     if len(value.encode("utf-16-le")) > 2 * limit:
         raise ValueError
+    # The four Hangul fillers are letters in Unicode, but render as blank.
+    if not any(c.isalnum() and c not in "\u115f\u1160\u3164\uffa0" for c in value):
+        raise ValueError
     for char in value:
         if multiline and char == "\n":
             continue

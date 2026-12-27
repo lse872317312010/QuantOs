@@ -121,6 +121,10 @@ def test_valid_unsigned_and_no_silent_digest_downgrade(archive, tmp_path, capsys
         ("disposition", []),
         ("reviewer", " "),
         ("reviewer", "\u200b"),
+        ("reviewer", "\ufe0f"),
+        ("reviewer", "\u115f\u1160\u3164\uffa0"),
+        ("comment", "\u2800"),
+        ("comment", "\u034f"),
         ("reviewer", "x" * 65),
         ("comment", "secret\u202e"),
         ("comment", "\ud800"),
@@ -187,7 +191,15 @@ def test_browser_exports_only_a_deliberate_opinion(archive, tmp_path):
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         page.locator("button").click()
         page.locator("input[value=revise]").check()
+        assert not page.locator("#reviewer").evaluate("field => field.spellcheck")
+        page.fill("#reviewer", "\ufe0f")
+        page.fill("#comment", "\u2800")
+        page.locator("button").click()
+        assert not page.locator("#reviewer").evaluate("field => field.checkValidity()")
+        note["reviewer"] = "合成测试员 3"
         page.fill("#reviewer", note["reviewer"])
+        page.locator("button").click()
+        assert not page.locator("#comment").evaluate("field => field.checkValidity()")
         page.fill("#comment", "   ")
         page.locator("button").click()
         assert not events
